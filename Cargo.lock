@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "accordion-core"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#d654bea73501917668837ba3ded67a1ab1c852ca"
+source = "git+https://github.com/accordion-suite/accordion-core#22ec6c61df4b6922ac8a15872d67d8e8d324a6c6"
 dependencies = [
  "accordion-sandbox",
  "accordion-types",
@@ -45,6 +45,7 @@ dependencies = [
  "axum",
  "ego-tree",
  "http-body-util",
+ "mail-builder",
  "mail-parser",
  "scraper",
  "serde",
@@ -60,7 +61,7 @@ dependencies = [
 [[package]]
 name = "accordion-module"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#d654bea73501917668837ba3ded67a1ab1c852ca"
+source = "git+https://github.com/accordion-suite/accordion-core#22ec6c61df4b6922ac8a15872d67d8e8d324a6c6"
 dependencies = [
  "accordion-core",
  "accordion-types",
@@ -74,7 +75,7 @@ dependencies = [
 [[package]]
 name = "accordion-sandbox"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#d654bea73501917668837ba3ded67a1ab1c852ca"
+source = "git+https://github.com/accordion-suite/accordion-core#22ec6c61df4b6922ac8a15872d67d8e8d324a6c6"
 dependencies = [
  "landlock",
  "libc",
@@ -87,7 +88,7 @@ dependencies = [
 [[package]]
 name = "accordion-types"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#d654bea73501917668837ba3ded67a1ab1c852ca"
+source = "git+https://github.com/accordion-suite/accordion-core#22ec6c61df4b6922ac8a15872d67d8e8d324a6c6"
 dependencies = [
  "serde",
  "uuid",
@@ -944,6 +945,16 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "mail-builder"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aca3ad941e4c466402151719d6b4cea4bdfcb212b11e5970afa75e7d28c6502a"
+dependencies = [
+ "encodify",
+ "web-time",
+]
 
 [[package]]
 name = "mail-parser"
@@ -1953,6 +1964,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]

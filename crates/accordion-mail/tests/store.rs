@@ -408,6 +408,9 @@ async fn rename(server: &common::Server, who: accordion_types::UserId, username:
 async fn a_message_that_cant_be_read_is_still_kept() {
     // Nothing answers as the sandbox.
     let mut server = start_with("/nonexistent").await;
+    // Stopped first, or on a busy computer its first look could find the
+    // message and count as a try.
+    server.stop_mail().await;
     let alex = server.alex;
     let text = message("1@x", "Safe", "");
     let id = server.deliver(alex, &text).await;

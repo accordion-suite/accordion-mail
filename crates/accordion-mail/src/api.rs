@@ -4,6 +4,8 @@
 //! A list is named by the mailbox it shows: `inbox`, `drafts`, `sent`,
 //! `archive`, `spam`, `trash`, `starred`, or a label's ID.
 
+mod writing;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -25,8 +27,10 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
+use crate::addresses::Addresses;
 use crate::conversations::{Change, Chosen, Conversation, MAX_CHANGED, Place, View, Was};
 use crate::message::{Attachment, PART_COMMAND, Person, Read};
+use crate::queue::Undelivered;
 use crate::show::{self, Shown, picture_type};
 use crate::store::{Error, Flag, Message, Reading, Role, Store};
 
@@ -46,16 +50,22 @@ pub(crate) struct MailState {
     pub storage: Storage,
     pub thumbnails: Thumbnails,
     pub store: Store,
+    pub addresses: Addresses,
     pub reads: Arc<Semaphore>,
 }
 
 impl MailState {
-    pub(crate) fn new(services: &accordion_module::Services, store: Store) -> Self {
+    pub(crate) fn new(
+        services: &accordion_module::Services,
+        store: Store,
+        addresses: Addresses,
+    ) -> Self {
         Self {
             identity: services.identity.clone(),
             storage: services.storage.clone(),
             thumbnails: services.thumbnails.clone(),
             store,
+            addresses,
             reads: Arc::new(Semaphore::new(READS)),
         }
     }
@@ -82,18 +92,22 @@ pub(crate) fn routes(state: MailState) -> Router {
         .route("/messages/{id}/original", get(original))
         .route("/messages/{id}/parts/{part}", get(part))
         .route("/messages/{id}/parts/{part}/save", post(save_part))
+        .merge(writing::routes())
         .with_state(state)
 }
 
 impl From<Error> for ApiError {
     fn from(err: Error) -> Self {
         let status = match err {
-            Error::NotFound | Error::NoMailbox => StatusCode::NOT_FOUND,
-            Error::LabelName => StatusCode::BAD_REQUEST,
-            Error::LabelTaken | Error::TooManyLabels | Error::NotALabel | Error::NotInTrash => {
-                StatusCode::CONFLICT
-            }
-            Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Error::NotFound | Error::NoMailbox | Error::NoDraft => StatusCode::NOT_FOUND,
+            Error::LabelName | Error::TooManyPeople => StatusCode::BAD_REQUEST,
+            Error::LabelTaken
+            | Error::TooManyLabels
+            | Error::NotALabel
+            | Error::NotInTrash
+            | Error::DraftInTrash => StatusCode::CONFLICT,
+            Error::DraftChanged => StatusCode::PRECONDITION_FAILED,
+            Error::TooLarge | Error::FilesTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Storage(err) => return err.into(),
             Error::Database(_) => {
                 tracing::error!("mail error: {err}");
@@ -283,6 +297,8 @@ struct ConversationView {
     attachments: bool,
     /// Whether it has a draft.
     draft: bool,
+    /// The draft, when that's all there is to it.
+    draft_id: Option<MessageId>,
     labels: Vec<MailboxId>,
 }
 
@@ -373,6 +389,10 @@ impl ConversationView {
             draft: messages
                 .iter()
                 .any(|message| message.mailboxes.contains(&list.drafts)),
+            draft_id: match &messages[..] {
+                [only] if only.mailboxes.contains(&list.drafts) => Some(only.id),
+                _ => None,
+            },
             labels: list.labels(messages),
         }
     }
@@ -445,12 +465,25 @@ struct MessageView {
     unread: bool,
     starred: bool,
     draft: bool,
+    /// Who it hasn't reached yet, of the people it was sent to.
+    undelivered: Vec<UndeliveredView>,
     /// The version of how it's shown, for the page's address.
     version: u32,
 }
 
+/// Someone a sent message hasn't reached.
+#[derive(Serialize)]
+struct UndeliveredView {
+    #[serde(flatten)]
+    to: Person,
+    /// Whether their storage is full, rather than something else.
+    full: bool,
+    /// When Accordion stops trying.
+    until: String,
+}
+
 impl MessageView {
-    fn new(list: &List, message: Message) -> Self {
+    fn new(list: &List, message: Message, undelivered: &[Undelivered]) -> Self {
         let me = list.is_own(&message);
         let draft = message.mailboxes.contains(&list.drafts);
         let (reading, read) = match message.reading {
@@ -479,6 +512,15 @@ impl MessageView {
             unread: !message.flags.contains(&Flag::Seen),
             starred: message.flags.contains(&Flag::Starred),
             draft,
+            undelivered: undelivered
+                .iter()
+                .filter(|one| one.message == message.id)
+                .map(|one| UndeliveredView {
+                    to: one.to.clone(),
+                    full: one.full,
+                    until: one.until.clone(),
+                })
+                .collect(),
             version: show::VERSION,
         }
     }
@@ -495,6 +537,7 @@ async fn conversation(
 ) -> Result<Json<OpenView>, ApiError> {
     let list = list(&state, me.user.id, &query.list).await?;
     let messages = state.store.conversation(me.user.id, id, list.view).await?;
+    let undelivered = state.store.undelivered(me.user.id, id).await?;
     Ok(Json(OpenView {
         id,
         subject: messages
@@ -505,7 +548,7 @@ async fn conversation(
         labels: list.labels(&messages),
         messages: messages
             .into_iter()
-            .map(|message| MessageView::new(&list, message))
+            .map(|message| MessageView::new(&list, message, &undelivered))
             .collect(),
     }))
 }
@@ -653,6 +696,16 @@ impl MailState {
     }
 }
 
+impl MailState {
+    /// One of a message's files, decoded. A draft's are kept beside it.
+    async fn part(&self, message: &Message, owner: UserId, part: u32) -> Result<Vec<u8>, ApiError> {
+        match self.store.draft_file(owner, message.id, part).await? {
+            Some(file) => Ok(self.store.contents(file.hash).await?),
+            None => self.run(message, &[PART_COMMAND, &part.to_string()]).await,
+        }
+    }
+}
+
 /// Nothing runs, nothing comes from anywhere but this server, and only
 /// Accordion's own pages can frame it. Without `allow-scripts`, sharing the
 /// server's origin only lets the web app measure the page and style it.
@@ -779,9 +832,7 @@ async fn part(
     if let Some(known) = known {
         return Ok(known);
     }
-    let contents = state
-        .run(&message, &[PART_COMMAND, &part.to_string()])
-        .await?;
+    let contents = state.part(&message, me.user.id, part).await?;
     match picture {
         Some(content_type) => {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -817,9 +868,7 @@ async fn save_part(
 ) -> Result<(StatusCode, Json<SavedView>), ApiError> {
     let message = state.store.message(me.user.id, id).await?;
     let file = attachment(&message, part)?;
-    let contents = state
-        .run(&message, &[PART_COMMAND, &part.to_string()])
-        .await?;
+    let contents = state.part(&message, me.user.id, part).await?;
     let storage = state.storage.acting_as(actor(&me));
     let top = storage.top_folder(me.user.id).await?;
     let wanted = name_of(&file);

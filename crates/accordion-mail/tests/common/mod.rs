@@ -98,6 +98,7 @@ pub async fn start_with(sandbox: &str) -> Server {
             .unwrap(),
         live: Live::new(db.clone(), &identity),
         link_origin: watch::channel(None).1,
+        server_address: watch::channel(Some("home.example.com".to_owned())).1,
         takeout,
         packs: Packs::canned(db, dir.path()).await.unwrap(),
     };
@@ -114,7 +115,7 @@ pub async fn start_with(sandbox: &str) -> Server {
     server
 }
 
-async fn person(identity: &Identity, username: &str, role: Role) -> UserId {
+pub async fn person(identity: &Identity, username: &str, role: Role) -> UserId {
     identity
         .create_user(NewUser {
             username: username.into(),
@@ -192,6 +193,30 @@ impl Server {
         let (parts, body) = response.into_parts();
         let bytes = body.collect().await.unwrap().to_bytes();
         (parts.status, parts.headers, bytes.to_vec())
+    }
+
+    /// Sends a file as a request's body, and returns the JSON it answers
+    /// with.
+    pub async fn upload(
+        &self,
+        bearer: &str,
+        path: &str,
+        content_type: &str,
+        contents: &[u8],
+    ) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/mail{path}"))
+            .header("content-type", content_type)
+            .header("authorization", bearer)
+            .body(Body::from(contents.to_vec()))
+            .unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, value)
     }
 
     /// Sends one request, and returns the JSON it answers with.

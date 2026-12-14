@@ -7,10 +7,14 @@
 //! it ([`message`]). A Maildir beside the rest of the data shows
 //! everything as hard links, for any program that reads one ([`maildir`]).
 
+mod addresses;
 mod api;
+mod compose;
 mod conversations;
+mod drafts;
 mod maildir;
 pub mod message;
+mod queue;
 mod reader;
 pub mod show;
 mod store;
@@ -22,6 +26,8 @@ use accordion_core::db::Migration;
 use accordion_module::{BoxFuture, Module, Routes, Services, StartError, Started, Stopping};
 
 pub use conversations::{Change, Chosen, Conversation, Counted, Place, View, Was};
+pub use drafts::{Answers, Draft, How};
+pub use queue::Undelivered;
 pub use store::{Error, Flag, Mailbox, Message, New, READ_TRIES, Reading, Role, Store};
 
 /// The name Mail's migrations are recorded under, and what it keeps in
@@ -34,19 +40,26 @@ static MIGRATIONS: &[Migration] = &[
     threads::MIGRATION,
     maildir::MIGRATION,
     conversations::MIGRATION,
+    drafts::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.
-pub const COMMANDS: &[&str] = &[message::COMMAND, message::PART_COMMAND, show::COMMAND];
+pub const COMMANDS: &[&str] = &[
+    message::COMMAND,
+    message::PART_COMMAND,
+    show::COMMAND,
+    show::QUOTE_COMMAND,
+];
 
 /// Answers the commands the server's program runs in the sandbox for Mail:
-/// reading a message, showing it, and taking a file out of it. Returns the
+/// reading a message, showing or quoting it, and taking a file out of it. Returns the
 /// exit code, or `None` if `command` isn't one of Mail's.
 pub fn answer(command: &OsStr, args: impl Iterator<Item = OsString>) -> Option<i32> {
     match command.to_str()? {
         message::COMMAND => Some(message::main()),
         message::PART_COMMAND => Some(message::part_main(args)),
         show::COMMAND => Some(show::main()),
+        show::QUOTE_COMMAND => Some(show::quote_main(args)),
         _ => None,
     }
 }
@@ -63,7 +76,8 @@ impl Module for Mail {
         "Mail"
     }
 
-    /// Mail can't be written yet, so it waits for an admin to turn it on.
+    /// Mail has no search or notifications yet, so it waits for an admin to
+    /// turn it on.
     fn starts_on(&self) -> bool {
         false
     }
@@ -83,16 +97,23 @@ impl Module for Mail {
         Box::pin(async move {
             let store = Store::open(&services).await?;
             let maildir = maildir::Maildir::open(store.clone(), &services)?;
-            let api = api::routes(api::MailState::new(&services, store.clone()));
+            let addresses = addresses::Addresses::new(&services);
+            let state = api::MailState::new(&services, store.clone(), addresses.clone());
+            let api = api::routes(state);
+            let queue = queue::Queue::new(store.clone(), &services, addresses);
             let reader = reader::Reader::new(store, &services);
-            let (stopped, reading) = (stopping.clone(), stopping);
+            let (stopped, delivering, reading) = (stopping.clone(), stopping.clone(), stopping);
             Ok(Started {
                 routes: Routes {
                     api: Some(api),
                     ..Routes::default()
                 },
                 background: Some(Box::pin(async move {
-                    tokio::join!(maildir.run(stopped), reader.run(reading));
+                    tokio::join!(
+                        maildir.run(stopped),
+                        queue.run(delivering),
+                        reader.run(reading)
+                    );
                 })),
             })
         })

@@ -19,6 +19,9 @@ accordion-types = { git = "https://github.com/accordion-suite/accordion-core", v
 axum = { version = "0.8.9", features = ["ws"] }
 # The tree scraper parses HTML into.
 ego-tree = "0.11.1"
+# Writes messages. Without its default, it doesn't look up this computer's
+# name, which has no place in anyone's mail.
+mail-builder = { version = "2.0.1", default-features = false }
 # Every character set mail comes in, such as Japanese and Chinese ones.
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
 # Reads a message's HTML as browsers do.

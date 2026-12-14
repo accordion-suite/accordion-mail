@@ -28,7 +28,7 @@ pub const MAX_MESSAGE: u64 = 64 * 1024 * 1024;
 /// itself always keeps the whole of it.
 const MAX_TEXT: usize = 1000;
 /// The longest start of the text, for lists.
-const MAX_PREVIEW: usize = 200;
+pub(crate) const MAX_PREVIEW: usize = 200;
 /// The most people kept from one header, and the most attachments.
 const MAX_LISTED: usize = 1000;
 /// How many messages up the thread are followed. The last ones are the
@@ -201,7 +201,7 @@ fn people(list: Option<AddressList<'_>>) -> Vec<Person> {
 
 /// `text` on one line, with each run of spaces and line breaks as one
 /// space, and without characters that can't be seen.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let mut line = String::with_capacity(text.len());
     for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
         if word.is_empty() {

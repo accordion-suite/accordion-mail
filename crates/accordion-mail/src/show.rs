@@ -11,7 +11,7 @@
 //! follows light and dark. One that does is shown on white, as its sender
 //! saw it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use ego_tree::NodeId;
@@ -49,17 +49,24 @@ pub struct Shown {
 /// read, or too long to show.
 pub fn show(contents: &[u8]) -> Option<Shown> {
     let message = MessageParser::default().parse(contents)?;
-    let pictures = pictures_by_id(&message);
+    let mut pictures = Pictures {
+        by_id: pictures_by_id(&message),
+        ..Pictures::default()
+    };
+    write_body(&message, &mut pictures)
+}
+
+fn write_body(message: &Message<'_>, pictures: &mut Pictures) -> Option<Shown> {
     let mut shown = Shown::default();
     for part in message.html_body() {
         match part.kind() {
-            PartKind::Html => write_html(&mut shown, &part.text()?, &pictures),
-            PartKind::Text => write_text(&mut shown, &part),
+            PartKind::Html => write_html(&mut shown, &part.text()?, pictures),
+            PartKind::Text => write_text(&mut shown, &part, pictures.quoted.is_none()),
             _ if is_picture(&part) => {
                 let _ = write!(
                     shown.html,
-                    "<p><img src=\"parts/{}?show=1\" alt=\"{}\"></p>",
-                    part.id(),
+                    "<p><img src=\"{}\" alt=\"{}\"></p>",
+                    pictures.address(part.id()),
                     escaped(part.attachment_name().unwrap_or_default())
                 );
             }
@@ -70,6 +77,73 @@ pub fn show(contents: &[u8]) -> Option<Shown> {
         }
     }
     Some(shown)
+}
+
+/// The command that writes a message for quoting in an answer. Its
+/// argument is a name for the quote that no other in the message has: 32
+/// letters and digits.
+pub const QUOTE_COMMAND: &str = "mail-quote";
+
+/// A message, as an answer to it or a forward of it carries it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quoted {
+    pub html: String,
+    pub text: String,
+    /// The pictures it shows: their parts of the message, and the IDs it
+    /// shows them by.
+    pub pictures: Vec<(u32, String)>,
+}
+
+/// Writes a message for quoting as `name`. It's as safe as one that's
+/// shown, though whoever gets it has their own copy written again.
+pub fn quote(contents: &[u8], name: &str) -> Option<Quoted> {
+    let message = MessageParser::default().parse(contents)?;
+    let mut pictures = Pictures {
+        by_id: pictures_by_id(&message),
+        quoted: Some(name.to_owned()),
+        used: BTreeSet::new(),
+    };
+    let shown = write_body(&message, &mut pictures)?;
+    let text: Vec<String> = message
+        .text_bodies()
+        .map(|text| text.into_owned())
+        .collect();
+    Some(Quoted {
+        html: format!("<div class=\"q{name}\">{}</div>", shown.html),
+        text: text.join("\n"),
+        pictures: pictures
+            .used
+            .iter()
+            .map(|part| (*part, quoted_id(*part, name)))
+            .collect(),
+    })
+}
+
+fn quoted_id(part: u32, name: &str) -> String {
+    format!("p{part}.{name}@accordion")
+}
+
+/// The message's own pictures, and how its text shows them.
+#[derive(Default)]
+struct Pictures {
+    /// Their parts, by the IDs the text has.
+    by_id: HashMap<String, u32>,
+    /// For a quote, its name. Its pictures go with it, under new IDs.
+    quoted: Option<String>,
+    /// Which ones the quote shows.
+    used: BTreeSet<u32>,
+}
+
+impl Pictures {
+    fn address(&mut self, part: u32) -> String {
+        match &self.quoted {
+            None => format!("parts/{part}?show=1"),
+            Some(name) => {
+                self.used.insert(part);
+                format!("cid:{}", quoted_id(part, name))
+            }
+        }
+    }
 }
 
 /// The kinds of picture every browser shows, which can't hold anything
@@ -305,7 +379,7 @@ fn is(list: &[&str], name: &str) -> bool {
     list.contains(&name)
 }
 
-fn write_html(shown: &mut Shown, text: &str, pictures: &HashMap<String, u32>) {
+fn write_html(shown: &mut Shown, text: &str, pictures: &mut Pictures) {
     let html = Html::parse_document(text);
     let sheets: Vec<String> = html
         .tree
@@ -316,7 +390,7 @@ fn write_html(shown: &mut Shown, text: &str, pictures: &HashMap<String, u32>) {
                 .children()
                 .filter_map(|child| child.value().as_text().map(|text| text.to_string()))
                 .collect();
-            sheet(&css)
+            sheet(&css, pictures.quoted.as_deref())
         })
         .collect();
     let styled = sheets.iter().any(|css| has_color(css)) || sets_colors(&html);
@@ -325,7 +399,11 @@ fn write_html(shown: &mut Shown, text: &str, pictures: &HashMap<String, u32>) {
         // `sheet` leaves no `<`, so this can't end early.
         let _ = write!(shown.html, "<style>{css}</style>");
     }
-    let folded = quoted_end(&html);
+    // What a quote quotes itself stays open in it.
+    let folded = match pictures.quoted {
+        None => quoted_end(&html),
+        Some(_) => None,
+    };
 
     // How deep inside left-out tags the walk is, and what closes each open
     // tag that was written.
@@ -386,16 +464,16 @@ fn written_as(name: &str) -> Option<&str> {
     }
 }
 
-fn open_tag(shown: &mut Shown, element: &Element, styled: bool, pictures: &HashMap<String, u32>) {
+fn open_tag(shown: &mut Shown, element: &Element, styled: bool, pictures: &mut Pictures) {
     let name = element.name();
     let Some(tag) = written_as(name) else { return };
     let mut attributes = String::new();
     if tag == "img" {
         let address = element.attr("src").unwrap_or_default().trim();
-        let own = content_id(address).and_then(|id| pictures.get(&id));
+        let own = content_id(address).and_then(|id| pictures.by_id.get(&id).copied());
         match own {
             Some(part) => {
-                let _ = write!(attributes, " src=\"parts/{part}?show=1\"");
+                let _ = write!(attributes, " src=\"{}\"", pictures.address(part));
             }
             None if is_picture_data(address) => {
                 let _ = write!(attributes, " src=\"{}\"", escaped(address));
@@ -598,14 +676,36 @@ fn is_quote(element: &Element) -> bool {
 
 /// A style sheet without rules that fetch anything. Rules for dark screens
 /// go too, since a message with colors is always shown on white.
-fn sheet(css: &str) -> String {
+/// In a quote, they reach only what's in it.
+fn sheet(css: &str, quote: Option<&str>) -> String {
     let css = without_comments(css).replace("<!--", "").replace("-->", "");
     let mut out = String::new();
-    write_rules(&mut out, &css, 0);
+    write_rules(&mut out, &css, quote, 0);
     out
 }
 
-fn write_rules(out: &mut String, css: &str, depth: usize) {
+/// `selectors`, for what's in the quote called `name` only.
+fn within(selectors: &str, name: &str) -> String {
+    let selectors: Vec<String> = split(selectors, ',')
+        .map(|selector| {
+            let selector = selector.trim();
+            // The quote stands for the whole page it was.
+            let rest = ["html", "body"]
+                .iter()
+                .find_map(|root| selector.strip_prefix(root))
+                .filter(|rest| {
+                    !rest.starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_')
+                });
+            match rest {
+                Some(rest) => format!(".q{name}{rest}"),
+                None => format!(".q{name} {selector}"),
+            }
+        })
+        .collect();
+    selectors.join(",")
+}
+
+fn write_rules(out: &mut String, css: &str, quote: Option<&str>, depth: usize) {
     let mut rest = css;
     while let Some(open) = find(rest, &['{', ';']) {
         if rest[open..].starts_with(';') {
@@ -625,12 +725,16 @@ fn write_rules(out: &mut String, css: &str, depth: usize) {
         if let Some(query) = lower.strip_prefix("@media") {
             if depth < 4 && !query.contains("prefers-color-scheme") {
                 let _ = write!(out, "{rule}{{");
-                write_rules(out, inside, depth + 1);
+                write_rules(out, inside, quote, depth + 1);
                 out.push('}');
             }
         } else if !rule.is_empty() && !rule.starts_with('@') {
             let kept = declarations(inside, true);
             if !kept.is_empty() {
+                let rule = match quote {
+                    Some(name) => &within(rule, name),
+                    None => rule,
+                };
                 let _ = write!(out, "{rule}{{{kept}}}");
             }
         }
@@ -767,7 +871,8 @@ fn has_unit(value: &str, unit: &str) -> bool {
 
 // Plain text.
 
-fn write_text(shown: &mut Shown, part: &MessagePart<'_>) {
+/// `folds` is whether the quoted end folds away.
+fn write_text(shown: &mut Shown, part: &MessagePart<'_>, folds: bool) {
     let Some(text) = part.text() else { return };
     let kind = part.content_type();
     let attribute = |name| kind.as_ref().and_then(|kind| kind.attribute(name));
@@ -783,7 +888,7 @@ fn write_text(shown: &mut Shown, part: &MessagePart<'_>) {
     while end > 0 && (lines[end - 1].0 > 0 || lines[end - 1].1.trim().is_empty()) {
         end -= 1;
     }
-    let has_quote = lines[end..].iter().any(|(depth, _)| *depth > 0);
+    let has_quote = folds && lines[end..].iter().any(|(depth, _)| *depth > 0);
     let mut fold = None;
     if has_quote {
         let mut start = end;
@@ -981,6 +1086,20 @@ pub fn main() -> i32 {
     crate::message::answer(|contents| {
         let shown = show(contents).ok_or("it can't be shown")?;
         Ok(serde_json::to_vec(&shown).expect("a page is JSON"))
+    })
+}
+
+/// Answers [`QUOTE_COMMAND`]: writes the message on standard input for
+/// quoting, as JSON. Returns the exit code.
+pub fn quote_main(mut args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    let name = args
+        .next()
+        .and_then(|name| name.into_string().ok())
+        .filter(|name| name.len() == 32 && name.bytes().all(|b| b.is_ascii_alphanumeric()));
+    crate::message::answer(|contents| {
+        let name = name.ok_or("the quote has no name")?;
+        let quoted = quote(contents, &name).ok_or("it can't be quoted")?;
+        Ok(serde_json::to_vec(&quoted).expect("a quote is JSON"))
     })
 }
 
@@ -1215,5 +1334,31 @@ mod tests {
         );
         let deep = "<div>".repeat(2000) + "deep";
         assert!(html(&deep).html.contains("deep"));
+    }
+
+    #[test]
+    fn quotes_a_message_to_go_in_another() {
+        let name = "0123456789abcdef0123456789abcdef";
+        let message = b"Content-Type: multipart/related; boundary=b\r\n\r\n\
+              --b\r\nContent-Type: text/html\r\n\r\n\
+              <style>body, p > a:is(b, i) {color: red} @media print {body.x b {color: blue}}</style>\
+              <p>Look <img src='cid:a@x'><img src='https://example.com/t.gif' alt='Logo'></p>\
+              <script>alert(1)</script>\
+              <blockquote type=cite>Before</blockquote>\r\n\
+              --b\r\nContent-Type: image/png\r\nContent-ID: <a@x>\r\n\r\na\r\n\
+              --b\r\nContent-Type: image/png\r\nContent-ID: <b@x>\r\n\r\nb\r\n--b--\r\n";
+        let quoted = quote(message, name).unwrap();
+        assert_eq!(quoted.pictures, [(2, format!("p2.{name}@accordion"))]);
+        // Its styles stay in it, and nothing in it folds, runs, or fetches.
+        assert_eq!(
+            quoted.html,
+            format!(
+                "<div class=\"q{name}\"><style>.q{name},.q{name} p > a:is(b, i){{color:red}}\
+                 @media print{{.q{name}.x b{{color:blue}}}}</style><div><p>Look \
+                 <img src=\"cid:p2.{name}@accordion\"><span class=\"left-out\">Logo</span></p>\
+                 <blockquote type=\"cite\">Before</blockquote></div></div>"
+            )
+        );
+        assert!(quoted.text.contains("Look"), "{}", quoted.text);
     }
 }

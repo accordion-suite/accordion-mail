@@ -1,0 +1,627 @@
+//! Writing messages: who they can go to, drafts and their files, and
+//! sending.
+
+use std::collections::BTreeSet;
+
+use accordion_module::auth::actor;
+use accordion_module::{ApiError, Authenticated};
+use accordion_types::{ItemId, MessageId, ThreadId};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+
+use super::{MailState, attachment, bad_request, file_name, name_of, read};
+use crate::addresses::Destination;
+use crate::compose::{File, Letter, content_type, escaped, quoted};
+use crate::drafts::{Answers, Draft, DraftFile, How, MAX_FILES_SIZE, NewFile, Outgoing, Saved};
+use crate::message::{COMMAND, MAX_MESSAGE, Person, Read};
+use crate::show::{QUOTE_COMMAND, Quoted, picture_type};
+use crate::store::{Error, Message};
+
+/// The largest draft, as JSON: its text twice, as a page and on its own.
+const MAX_DRAFT: usize = 10 * 1024 * 1024;
+
+pub(super) fn routes() -> Router<MailState> {
+    let files = usize::try_from(MAX_FILES_SIZE).unwrap_or(usize::MAX);
+    Router::new()
+        .route("/people", get(people))
+        .route("/drafts", post(new_draft))
+        .route(
+            "/drafts/{id}",
+            get(draft).put(save_draft).delete(drop_draft),
+        )
+        .layer(DefaultBodyLimit::max(MAX_DRAFT))
+        .route(
+            "/drafts/{id}/files",
+            // One byte more, so a file that's too large gets Mail's answer.
+            post(add_file).layer(DefaultBodyLimit::max(files + 1)),
+        )
+        .route("/drafts/{id}/files/drive", post(add_from_drive))
+        .route("/drafts/{id}/files/{number}", delete(remove_file))
+        .route("/drafts/{id}/send", post(send))
+}
+
+#[derive(Serialize)]
+struct PeopleView {
+    people: Vec<PersonView>,
+    /// Every name after the @ that's this server's, such as one it had
+    /// before. The same people are at each.
+    hosts: BTreeSet<String>,
+}
+
+#[derive(Serialize)]
+struct PersonView {
+    /// Their account, for their picture.
+    id: accordion_types::UserId,
+    name: String,
+    address: String,
+    /// Whether it's the signed-in person.
+    me: bool,
+}
+
+/// `GET /people`: everyone on this server, by name, with the address mail
+/// reaches them at.
+async fn people(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+) -> Result<Json<PeopleView>, ApiError> {
+    let people = state
+        .addresses
+        .people()
+        .await?
+        .into_iter()
+        .map(|one| PersonView {
+            me: one.id == me.user.id,
+            id: one.id,
+            name: one.name,
+            address: one.address,
+        })
+        .collect();
+    Ok(Json(PeopleView {
+        people,
+        hosts: state.addresses.hosts().await?,
+    }))
+}
+
+#[derive(Serialize)]
+struct DraftView {
+    id: MessageId,
+    /// Its conversation.
+    conversation: ThreadId,
+    version: i64,
+    #[serde(flatten)]
+    draft: Draft,
+    files: Vec<FileView>,
+}
+
+/// A file in a draft. What's in it is at `/messages/{draft}/parts/{number}`.
+#[derive(Serialize)]
+struct FileView {
+    number: u32,
+    name: String,
+    content_type: String,
+    size: u64,
+    /// Whether it's a picture in the text, which shows it as
+    /// `cid:{content_id}`.
+    inline: bool,
+    content_id: String,
+}
+
+impl FileView {
+    fn new(draft: MessageId, file: DraftFile) -> Self {
+        Self {
+            content_id: file.content_id(draft),
+            number: file.number,
+            name: file.name,
+            content_type: file.content_type,
+            size: file.size,
+            inline: file.inline,
+        }
+    }
+}
+
+impl DraftView {
+    fn new(saved: Saved) -> Self {
+        Self {
+            id: saved.id,
+            conversation: saved.thread,
+            version: saved.version,
+            draft: saved.draft,
+            files: saved
+                .files
+                .into_iter()
+                .map(|file| FileView::new(saved.id, file))
+                .collect(),
+        }
+    }
+}
+
+/// `POST /drafts`: keeps a new draft. One that forwards a message takes the
+/// message's attachments.
+async fn new_draft(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Json(draft): Json<Draft>,
+) -> Result<(StatusCode, Json<DraftView>), ApiError> {
+    let from = state.addresses.of(&me.user).person();
+    let forwards = match &draft.answers {
+        // Also refuses a message that isn't theirs.
+        Some(answers) => {
+            let message = state.store.message(me.user.id, answers.message).await?;
+            (answers.how == How::Forward).then_some(message)
+        }
+        None => None,
+    };
+    let saved = state.store.new_draft(me.user.id, from, draft).await?;
+    let id = saved.id;
+    if let Some(message) = forwards
+        && let Err(err) = state.forward_files(&message, &saved, me.user.id).await
+    {
+        // Nobody should send it without noticing they're missing.
+        state.store.drop_draft(me.user.id, id).await?;
+        return Err(err);
+    }
+    let saved = state.store.draft(me.user.id, id).await?;
+    Ok((StatusCode::CREATED, Json(DraftView::new(saved))))
+}
+
+/// `GET /drafts/{id}`: a draft, to go on writing.
+async fn draft(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Path(id): Path<MessageId>,
+) -> Result<Json<DraftView>, ApiError> {
+    Ok(Json(DraftView::new(
+        state.store.draft(me.user.id, id).await?,
+    )))
+}
+
+#[derive(Deserialize)]
+struct Save {
+    /// The version it was changed from.
+    version: i64,
+    #[serde(flatten)]
+    draft: Draft,
+}
+
+#[derive(Serialize)]
+struct SavedView {
+    version: i64,
+}
+
+/// `PUT /drafts/{id}`: saves a draft. If another window saved it since
+/// `version`, the answer is "precondition failed", and it stays as it is.
+async fn save_draft(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Path(id): Path<MessageId>,
+    Json(save): Json<Save>,
+) -> Result<Json<SavedView>, ApiError> {
+    let from = state.addresses.of(&me.user).person();
+    let version = state
+        .store
+        .save_draft(me.user.id, from, id, save.version, save.draft)
+        .await?;
+    Ok(Json(SavedView { version }))
+}
+
+/// `DELETE /drafts/{id}`: deletes a draft for good, for one that's empty
+/// again. Others go to Trash, with `POST /changes`.
+async fn drop_draft(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Path(id): Path<MessageId>,
+) -> Result<StatusCode, ApiError> {
+    state.store.drop_draft(me.user.id, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// Files.
+
+#[derive(Deserialize)]
+struct FileQuery {
+    name: String,
+    /// Set for a picture in the text.
+    inline: Option<String>,
+}
+
+/// `POST /drafts/{id}/files?name=…`: adds a file, which is the request's
+/// body. With `inline=1`, it's a picture for the text.
+async fn add_file(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Path(id): Path<MessageId>,
+    Query(query): Query<FileQuery>,
+    headers: HeaderMap,
+    contents: Bytes,
+) -> Result<(StatusCode, Json<FileView>), ApiError> {
+    let said = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let content_type = content_type(said);
+    let inline = query.inline.is_some();
+    if inline && picture_type(&content_type).is_none() {
+        return Err(bad_request(
+            "Only PNG, JPEG, GIF, and WebP pictures can go in the text. Attach this file instead.",
+        ));
+    }
+    let file = NewFile {
+        name: named(&query.name, &content_type),
+        content_type,
+        inline,
+        contents: contents.into(),
+    };
+    let file = state.store.add_draft_file(me.user.id, id, file).await?;
+    Ok((StatusCode::CREATED, Json(FileView::new(id, file))))
+}
+
+fn named(name: &str, content_type: &str) -> String {
+    name_of(&crate::message::Attachment {
+        part: 0,
+        name: Some(file_name(name)),
+        content_type: content_type.to_owned(),
+        size: 0,
+        content_id: None,
+        shown: false,
+    })
+}
+
+#[derive(Deserialize)]
+struct FromDrive {
+    items: Vec<ItemId>,
+}
+
+/// `POST /drafts/{id}/files/drive`: adds copies of files in Drive that the
+/// person can open.
+async fn add_from_drive(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Path(id): Path<MessageId>,
+    Json(chosen): Json<FromDrive>,
+) -> Result<(StatusCode, Json<Vec<FileView>>), ApiError> {
+    let storage = state.storage.acting_as(actor(&me));
+    let mut added = Vec::new();
+    for item in chosen.items {
+        if storage.access(me.user.id, item).await?.is_none() {
+            return Err(ApiError::not_found());
+        }
+        let found = storage.item(item).await?.ok_or_else(ApiError::not_found)?;
+        let mut contents = Vec::new();
+        storage
+            .open_file(item)
+            .await?
+            .take(MAX_FILES_SIZE + 1)
+            .read_to_end(&mut contents)
+            .await
+            .map_err(storage_problem)?;
+        let content_type = type_of(&found.name).to_owned();
+        let file = NewFile {
+            name: named(&found.name, &content_type),
+            content_type,
+            inline: false,
+            contents,
+        };
+        let file = state.store.add_draft_file(me.user.id, id, file).await?;
+        added.push(FileView::new(id, file));
+    }
+    Ok((StatusCode::CREATED, Json(added)))
+}
+
+fn storage_problem(err: std::io::Error) -> ApiError {
+    accordion_core::storage::Error::from(err).into()
+}
+
+/// What kind of file a name says it is, for the ones mail programs show or
+/// open by their type. The rest go by their names.
+fn type_of(name: &str) -> &'static str {
+    let extension = name.rsplit_once('.').map(|(_, it)| it.to_ascii_lowercase());
+    match extension.as_deref().unwrap_or_default() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" => "image/heic",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "md" => "text/plain",
+        "html" | "htm" => "text/html",
+        "csv" => "text/csv",
+        "ics" => "text/calendar",
+        "vcf" => "text/vcard",
+        "zip" => "application/zip",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `DELETE /drafts/{id}/files/{number}`: takes a file out.
+async fn remove_file(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Path((id, number)): Path<(MessageId, u32)>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .store
+        .remove_draft_file(me.user.id, id, number)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+impl MailState {
+    /// Gives a draft the attachments of the message it forwards. Pictures
+    /// in the message's text go with the text.
+    async fn forward_files(
+        &self,
+        message: &Message,
+        draft: &Saved,
+        owner: accordion_types::UserId,
+    ) -> Result<(), ApiError> {
+        let found = read(message).map(|read| read.attachments.clone());
+        for file in found.into_iter().flatten().filter(|file| !file.shown) {
+            let contents = self.part(message, owner, file.part).await?;
+            let content_type = content_type(&file.content_type);
+            let file = NewFile {
+                name: name_of(&file),
+                content_type,
+                inline: false,
+                contents,
+            };
+            self.store.add_draft_file(owner, draft.id, file).await?;
+        }
+        Ok(())
+    }
+
+    /// The message a draft answers, for putting under its text.
+    async fn quote(
+        &self,
+        owner: accordion_types::UserId,
+        answers: &Answers,
+    ) -> Result<(Message, Quoted, Vec<File>), ApiError> {
+        let message = match self.store.message(owner, answers.message).await {
+            Err(Error::NotFound) => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "The message you're answering was deleted. Remove the quoted text, then send \
+                     again.",
+                ));
+            }
+            other => other?,
+        };
+        let name = MessageId::generate().as_uuid().simple().to_string();
+        let answer = self.run(&message, &[QUOTE_COMMAND, &name]).await?;
+        let quoted: Quoted = serde_json::from_slice(&answer).map_err(|err| {
+            tracing::warn!(%err, message = %message.id, "the sandbox answered with something else");
+            ApiError::server_problem()
+        })?;
+        let mut pictures = Vec::new();
+        for (part, content_id) in &quoted.pictures {
+            let file = attachment(&message, *part)?;
+            let Some(kind) = picture_type(&file.content_type) else {
+                continue;
+            };
+            pictures.push(File {
+                name: name_of(&file),
+                content_type: kind.to_owned(),
+                content_id: content_id.clone(),
+                contents: self.part(&message, owner, *part).await?,
+            });
+        }
+        Ok((message, quoted, pictures))
+    }
+}
+
+// Sending.
+
+#[derive(Deserialize)]
+struct Send {
+    /// The version that's sent: the last one saved.
+    version: i64,
+}
+
+#[derive(Serialize)]
+struct SentView {
+    id: MessageId,
+    conversation: ThreadId,
+}
+
+/// `POST /drafts/{id}/send`: sends a draft.
+async fn send(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Path(id): Path<MessageId>,
+    Json(send): Json<Send>,
+) -> Result<Json<SentView>, ApiError> {
+    let owner = me.user.id;
+    let saved = state.store.draft(owner, id).await?;
+    if saved.version != send.version {
+        return Err(Error::DraftChanged.into());
+    }
+    let Draft {
+        mut to,
+        mut cc,
+        mut bcc,
+        subject,
+        mut html,
+        mut text,
+        answers,
+    } = saved.draft;
+    let destinations = state.destinations([&mut to, &mut cc, &mut bcc]).await?;
+
+    let host = state.addresses.remember().await?;
+    let mut files = Vec::new();
+    for file in saved.files {
+        let content_id = file.content_id(id);
+        // A picture that was taken out of the text again doesn't go.
+        if !file.inline || html.contains(&content_id) {
+            files.push((
+                file.inline,
+                File {
+                    contents: state.store.contents(file.hash).await?,
+                    name: file.name,
+                    content_type: file.content_type,
+                    content_id,
+                },
+            ));
+        }
+    }
+    let (pictures, attachments): (Vec<_>, Vec<_>) = files.into_iter().partition(|(it, _)| *it);
+    let mut pictures: Vec<File> = pictures.into_iter().map(|(_, file)| file).collect();
+
+    let mut answered = Vec::new();
+    if let Some(answers) = &answers {
+        let original = if answers.quote {
+            let (original, quote, quoted_pictures) = state.quote(owner, answers).await?;
+            put_under(&mut html, &mut text, answers, &quote);
+            pictures.extend(quoted_pictures);
+            Some(original)
+        } else {
+            state.store.message(owner, answers.message).await.ok()
+        };
+        if let Some(read) = original.as_ref().and_then(read) {
+            answered.clone_from(&read.replies_to);
+            answered.extend(read.message_id.clone());
+        }
+    }
+
+    let sent = MessageId::generate();
+    let contents = Letter {
+        id: format!("{}@{host}", sent.as_uuid()),
+        from: state.addresses.of(&me.user).person(),
+        to,
+        cc,
+        bcc,
+        subject,
+        answers: answered,
+        html,
+        text,
+        pictures,
+        attachments: attachments.into_iter().map(|(_, file)| file).collect(),
+        automatic: false,
+    }
+    .write();
+    if contents.len() as u64 > MAX_MESSAGE {
+        return Err(Error::TooLarge.into());
+    }
+    // Read once, for everyone who gets it.
+    let read = state.read_now(&contents).await;
+    let to_self = destinations.iter().any(|(one, _)| *one == owner);
+    let outgoing = Outgoing {
+        draft: id,
+        version: send.version,
+        id: sent,
+        contents,
+        read,
+        to: destinations
+            .into_iter()
+            .filter(|(one, _)| *one != owner)
+            .collect(),
+        to_self,
+    };
+    let conversation = state.store.send(owner, outgoing).await?;
+    Ok(Json(SentView {
+        id: sent,
+        conversation,
+    }))
+}
+
+impl MailState {
+    /// Who a message goes to, each once, however often they're named. Gives
+    /// people on this server their names where the message has none.
+    async fn destinations(
+        &self,
+        lists: [&mut Vec<Person>; 3],
+    ) -> Result<Vec<(accordion_types::UserId, Person)>, ApiError> {
+        let people: Vec<&mut Person> = lists.into_iter().flatten().collect();
+        if people.is_empty() {
+            return Err(bad_request("Add someone to send this to."));
+        }
+        let addresses: Vec<&str> = people.iter().map(|one| one.address.as_str()).collect();
+        let found = self.addresses.find(&addresses).await?;
+        let refuse = |message: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message);
+        let mut going: Vec<(accordion_types::UserId, Person)> = Vec::new();
+        for (person, destination) in people.into_iter().zip(found) {
+            let address = &person.address;
+            match destination {
+                Destination::Local(local) => {
+                    if person.name.is_none() {
+                        person.name = Some(local.name);
+                    }
+                    if !going.iter().any(|(id, _)| *id == local.id) {
+                        going.push((local.id, person.clone()));
+                    }
+                }
+                Destination::Nobody => {
+                    return Err(refuse(format!(
+                        "Nobody here has the address {address}. Check the spelling."
+                    )));
+                }
+                Destination::Elsewhere => {
+                    return Err(refuse(format!(
+                        "{address} isn't on this server. For now, mail goes only to people who \
+                         have an account here."
+                    )));
+                }
+                Destination::Invalid => {
+                    return Err(refuse(format!("\"{address}\" isn't an email address.")));
+                }
+            }
+        }
+        Ok(going)
+    }
+
+    /// Reads a message that's about to be sent. If that fails, it's read
+    /// later like any other.
+    async fn read_now(&self, contents: &[u8]) -> Option<Read> {
+        let _turn = self.reads.acquire().await.expect("it's never closed");
+        let answer = match self.thumbnails.run_command(&[COMMAND], contents).await {
+            Ok(answer) => answer,
+            Err(why) => {
+                tracing::warn!(%why, "couldn't read a message being sent");
+                return None;
+            }
+        };
+        serde_json::from_slice::<Read>(&answer)
+            .ok()
+            .map(Read::shortened)
+    }
+}
+
+/// Puts the message that's answered under the answer, as Gmail writes it,
+/// so every program folds it away.
+fn put_under(html: &mut String, text: &mut String, answers: &Answers, quote: &Quoted) {
+    let intro = escaped(answers.intro.trim());
+    let over = match text.trim().is_empty() {
+        true => String::new(),
+        false => format!("{}\n\n", text.trim_end()),
+    };
+    match answers.how {
+        How::Reply => {
+            html.push_str(&format!(
+                "<br><div class=\"gmail_quote\"><div>{intro}</div><blockquote type=\"cite\" \
+                 style=\"margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex\">{}\
+                 </blockquote></div>",
+                quote.html
+            ));
+            *text = format!("{over}{}\n{}", answers.intro.trim(), quoted(&quote.text));
+        }
+        How::Forward => {
+            html.push_str(&format!(
+                "<br><div class=\"gmail_quote\"><div>{intro}</div><br>{}</div>",
+                quote.html
+            ));
+            *text = format!("{over}{}\n\n{}", answers.intro.trim(), quote.text);
+        }
+    }
+}

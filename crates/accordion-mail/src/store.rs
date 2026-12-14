@@ -23,7 +23,7 @@ use accordion_core::db::rusqlite::{self, OptionalExtension, Row, Transaction};
 use accordion_core::db::{self, Database, Migration};
 use accordion_core::live::{Hint, Live};
 use accordion_core::sql_now;
-use accordion_core::storage::{self, ContentHash, Storage, release_for};
+use accordion_core::storage::{self, Blob, ContentHash, Storage};
 use accordion_module::Services;
 use accordion_types::{MailboxId, MessageId, ThreadId, UserId};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -31,7 +31,7 @@ use tokio::sync::Notify;
 
 use crate::maildir::{self, folder_name};
 use crate::message::{MAX_MESSAGE, READER, Read};
-use crate::{MIGRATIONS, OWNER, threads};
+use crate::{MIGRATIONS, OWNER, drafts, threads};
 
 /// The longest label, in characters, with the labels it's nested in.
 const MAX_LABEL: usize = 200;
@@ -161,6 +161,21 @@ pub enum Error {
 
     #[error("Messages can be up to 64 MB, with their attachments.")]
     TooLarge,
+
+    #[error("That draft doesn't exist. It may have been sent or deleted.")]
+    NoDraft,
+
+    #[error("This draft is in Trash. Restore it to go on writing.")]
+    DraftInTrash,
+
+    #[error("This draft was changed in another window.")]
+    DraftChanged,
+
+    #[error("Attachments can take up to 40 MB in all. Share larger files from Drive instead.")]
+    FilesTooLarge,
+
+    #[error("A message can go to up to 200 people.")]
+    TooManyPeople,
 
     #[error(transparent)]
     Storage(#[from] storage::Error),
@@ -313,10 +328,12 @@ pub(crate) struct Waiting {
 #[derive(Clone)]
 pub struct Store {
     pub(crate) db: Database,
-    storage: Storage,
+    pub(crate) storage: Storage,
     live: Live,
     /// Rung when there may be messages to read.
     pub(crate) unread: Arc<Notify>,
+    /// Rung when there may be messages to deliver.
+    pub(crate) outgoing: Arc<Notify>,
     /// Rung when the Maildir may be behind.
     pub(crate) changed: Arc<Notify>,
 }
@@ -330,7 +347,9 @@ impl Store {
         // something this one didn't. What was found before stays until then.
         db.write(|tx| {
             tx.execute(
-                "UPDATE mail_messages SET reader = NULL, tries = 0 WHERE reader < ?1",
+                // Mail writes what a draft says by itself.
+                "UPDATE mail_messages SET reader = NULL, tries = 0
+                 WHERE reader < ?1 AND id NOT IN (SELECT message_id FROM mail_drafts)",
                 [READER],
             )
         })
@@ -341,6 +360,7 @@ impl Store {
             storage: services.storage.clone(),
             live: services.live.clone(),
             unread: Arc::default(),
+            outgoing: Arc::default(),
             changed: Arc::default(),
         })
     }
@@ -373,32 +393,13 @@ impl Store {
                         return Err(Error::TooLarge);
                     }
                     ensure_account(tx, owner)?;
-                    let modseq = next_modseq(tx, owner)?;
-                    let received = new.received.map(|at| {
-                        let at = at.min(SystemTime::now());
-                        at.duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs_f64()
-                    });
-                    tx.execute(
-                        concat!(
-                            "INSERT INTO mail_messages
-                                 (id, owner_id, thread_id, blob, size, received_at, modseq)
-                             VALUES (?1, ?2, ?3, ?4, ?5,
-                                 coalesce(strftime('%Y-%m-%dT%H:%M:%fZ', ?6, 'unixepoch'), ",
-                            sql_now!(),
-                            "), ?7)"
-                        ),
-                        (
-                            id.as_uuid(),
-                            owner.as_uuid(),
-                            ThreadId::generate().as_uuid(),
-                            &blob.hash.0[..],
-                            i64::try_from(blob.size).unwrap_or(i64::MAX),
-                            received,
-                            modseq,
-                        ),
-                    )?;
+                    let insertion = Insert {
+                        id,
+                        thread: ThreadId::generate(),
+                        blob,
+                        received: new.received,
+                    };
+                    insert(tx, owner, insertion)?;
                     for flag in new.flags {
                         set_flag(tx, id, flag, true)?;
                     }
@@ -841,7 +842,7 @@ pub(crate) async fn size(db: &Database) -> Result<u64, Error> {
 }
 
 /// Gives `owner` the mailboxes everyone has, the first time they need them.
-fn ensure_account(tx: &Transaction<'_>, owner: UserId) -> Result<(), Error> {
+pub(crate) fn ensure_account(tx: &Transaction<'_>, owner: UserId) -> Result<(), Error> {
     let made = tx.execute(
         concat!(
             "INSERT INTO mail_accounts (owner_id, created_at) VALUES (?1, ",
@@ -856,6 +857,47 @@ fn ensure_account(tx: &Transaction<'_>, owner: UserId) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// A message to keep.
+pub(crate) struct Insert {
+    pub id: MessageId,
+    pub thread: ThreadId,
+    pub blob: Blob,
+    /// `None` for now.
+    pub received: Option<SystemTime>,
+}
+
+/// Records a message whose contents are being stored. It isn't in any
+/// mailbox until [`arrange`] puts it in one. Returns the change's number.
+pub(crate) fn insert(tx: &Transaction<'_>, owner: UserId, new: Insert) -> Result<i64, Error> {
+    let modseq = next_modseq(tx, owner)?;
+    let received = new.received.map(|at| {
+        let at = at.min(SystemTime::now());
+        at.duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+    });
+    tx.execute(
+        concat!(
+            "INSERT INTO mail_messages
+                 (id, owner_id, thread_id, blob, size, received_at, modseq)
+             VALUES (?1, ?2, ?3, ?4, ?5,
+                 coalesce(strftime('%Y-%m-%dT%H:%M:%fZ', ?6, 'unixepoch'), ",
+            sql_now!(),
+            "), ?7)"
+        ),
+        (
+            new.id.as_uuid(),
+            owner.as_uuid(),
+            new.thread.as_uuid(),
+            &new.blob.hash.0[..],
+            i64::try_from(new.blob.size).unwrap_or(i64::MAX),
+            received,
+            modseq,
+        ),
+    )?;
+    Ok(modseq)
 }
 
 fn insert_mailbox(
@@ -1186,19 +1228,29 @@ pub(crate) fn arrange(
     Ok(())
 }
 
-/// Deletes one message for good, with its contents. The caller has already
-/// noted the change.
+/// Deletes one message in Trash or Spam for good, with its contents. The
+/// caller has already noted the change.
 pub(crate) fn delete(tx: &Transaction<'_>, id: MessageId) -> Result<(), Error> {
-    let (thread, removed): (ThreadId, bool) = tx.query_row(
-        "SELECT thread_id, removed_at IS NOT NULL FROM mail_messages WHERE id = ?1",
+    let removed: bool = tx.query_row(
+        "SELECT removed_at IS NOT NULL FROM mail_messages WHERE id = ?1",
         [id.as_uuid()],
-        |row| Ok((ThreadId::from_uuid(row.get(0)?), row.get(1)?)),
+        |row| row.get(0),
     )?;
     if !removed {
         return Err(Error::NotInTrash);
     }
+    erase(tx, id)
+}
+
+/// Deletes one message for good, wherever it is.
+pub(crate) fn erase(tx: &Transaction<'_>, id: MessageId) -> Result<(), Error> {
+    let thread = tx.query_row(
+        "SELECT thread_id FROM mail_messages WHERE id = ?1",
+        [id.as_uuid()],
+        |row| Ok(ThreadId::from_uuid(row.get(0)?)),
+    )?;
+    drafts::release_all(tx, id)?;
     tx.execute("DELETE FROM mail_messages WHERE id = ?1", [id.as_uuid()])?;
-    release_for(tx, OWNER, &id.to_string())?;
     threads::forget_if_empty(tx, thread)?;
     Ok(())
 }
