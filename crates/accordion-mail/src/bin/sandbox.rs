@@ -1,12 +1,14 @@
 //! The sandbox launcher on its own, for the tests that read messages. On a
 //! server, the server's own program is the launcher, and it answers
-//! `mail-read` too.
-
-use accordion_mail::message;
+//! these commands too.
 
 fn main() {
-    match std::env::args_os().nth(1) {
-        Some(command) if command == message::COMMAND => std::process::exit(message::main()),
-        _ => accordion_sandbox::main(),
+    let mut args = std::env::args_os().skip(1);
+    match args
+        .next()
+        .and_then(|command| accordion_mail::answer(&command, args))
+    {
+        Some(code) => std::process::exit(code),
+        None => accordion_sandbox::main(),
     }
 }

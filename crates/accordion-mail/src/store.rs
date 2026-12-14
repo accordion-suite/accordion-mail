@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use accordion_core::db::rusqlite::{self, OptionalExtension, Row, Transaction};
 use accordion_core::db::{self, Database, Migration};
+use accordion_core::live::{Hint, Live};
 use accordion_core::sql_now;
 use accordion_core::storage::{self, ContentHash, Storage, release_for};
 use accordion_module::Services;
@@ -41,6 +42,9 @@ const MAX_LABELS: i64 = 1000;
 /// How many times a message is tried before it's shown as one that can't
 /// be read.
 pub const READ_TRIES: u32 = 3;
+
+/// The kind of live hint a change to someone's mail sends them.
+const HINT: &str = "mail";
 
 /// The most messages one step of background work takes at once.
 pub(crate) const BATCH: usize = 200;
@@ -203,7 +207,7 @@ impl Role {
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|role| role.as_str() == text)
     }
 
@@ -219,7 +223,7 @@ impl Role {
     }
 
     /// Whether a message here is in no other mailbox.
-    fn is_exclusive(self) -> bool {
+    pub(crate) fn is_exclusive(self) -> bool {
         matches!(self, Self::Spam | Self::Trash)
     }
 }
@@ -310,6 +314,7 @@ pub(crate) struct Waiting {
 pub struct Store {
     pub(crate) db: Database,
     storage: Storage,
+    live: Live,
     /// Rung when there may be messages to read.
     pub(crate) unread: Arc<Notify>,
     /// Rung when the Maildir may be behind.
@@ -334,9 +339,17 @@ impl Store {
         Ok(Self {
             db,
             storage: services.storage.clone(),
+            live: services.live.clone(),
             unread: Arc::default(),
             changed: Arc::default(),
         })
+    }
+
+    /// After a change to `owner`'s mail: has the Maildir follow, and tells
+    /// their open browsers and apps.
+    pub(crate) fn tell(&self, owner: UserId) {
+        self.changed.notify_one();
+        self.live.send(Hint::person(HINT, owner));
     }
 
     /// Keeps a new message for `owner`. When this returns, the message is
@@ -398,7 +411,7 @@ impl Store {
             )
             .await?;
         self.unread.notify_one();
-        self.changed.notify_one();
+        self.tell(owner);
         Ok(id)
     }
 
@@ -422,7 +435,7 @@ impl Store {
             return Ok(mailboxes);
         }
         self.db.write(move |tx| ensure_account(tx, owner)).await?;
-        self.changed.notify_one();
+        self.tell(owner);
         self.read_mailboxes(owner).await
     }
 
@@ -481,7 +494,7 @@ impl Store {
                 Ok(id)
             })
             .await?;
-        self.changed.notify_one();
+        self.tell(owner);
         Ok(id)
     }
 
@@ -531,7 +544,7 @@ impl Store {
                 Ok(())
             })
             .await?;
-        self.changed.notify_one();
+        self.tell(owner);
         Ok(())
     }
 
@@ -559,7 +572,7 @@ impl Store {
                 Ok::<_, Error>(())
             })
             .await?;
-        self.changed.notify_one();
+        self.tell(owner);
         Ok(())
     }
 
@@ -611,11 +624,8 @@ impl Store {
             .read(move |conn| {
                 let messages = conn
                     .prepare_cached(&format!(
-                        "SELECT m.id, m.thread_id, m.blob, m.size, m.received_at, m.details,
-                                m.reader, m.seen, m.starred, m.answered, m.forwarded, m.draft,
-                                (SELECT group_concat(hex(p.mailbox_id)) FROM mail_placements p
-                                 WHERE p.message_id = m.id)
-                         FROM mail_messages m WHERE m.owner_id = ?1 AND {which}"
+                        "SELECT {MESSAGE_COLUMNS} FROM mail_messages m
+                         WHERE m.owner_id = ?1 AND {which}"
                     ))?
                     .query_map(
                         (
@@ -655,7 +665,7 @@ impl Store {
                 Ok::<_, Error>(())
             })
             .await?;
-        self.changed.notify_one();
+        self.tell(owner);
         Ok(())
     }
 
@@ -681,7 +691,7 @@ impl Store {
                 Ok::<_, Error>(())
             })
             .await?;
-        self.changed.notify_one();
+        self.tell(owner);
         Ok(())
     }
 
@@ -699,7 +709,7 @@ impl Store {
                     Ok::<_, Error>(())
                 })
                 .await?;
-            self.changed.notify_one();
+            self.tell(owner);
         }
         Ok(())
     }
@@ -771,10 +781,11 @@ impl Store {
 
     /// Keeps what a message says, and puts it in its thread.
     pub(crate) async fn was_read(&self, id: MessageId, read: Read) -> Result<(), Error> {
-        self.db
+        let owner = self
+            .db
             .write(move |tx| {
                 let Some(owner) = owner_of(tx, id)? else {
-                    return Ok(()); // Deleted meanwhile.
+                    return Ok(None); // Deleted meanwhile.
                 };
                 let modseq = next_modseq(tx, owner)?;
                 let details = serde_json::to_string(&read).expect("what a message says is JSON");
@@ -783,9 +794,13 @@ impl Store {
                     (id.as_uuid(), details, READER, modseq),
                 )?;
                 threads::join(tx, owner, id, &read, modseq)?;
-                Ok::<_, Error>(())
+                Ok::<_, Error>(Some(owner))
             })
-            .await
+            .await?;
+        if let Some(owner) = owner {
+            self.live.send(Hint::person(HINT, owner));
+        }
+        Ok(())
     }
 
     /// Notes that a message couldn't be read. Returns whether it should be
@@ -951,7 +966,11 @@ fn mailbox_named(
 
 /// A label of `owner`'s by its ID, and its name. Other mailboxes are
 /// refused.
-fn label(tx: &Transaction<'_>, owner: UserId, id: MailboxId) -> Result<(MailboxId, String), Error> {
+pub(crate) fn label(
+    tx: &Transaction<'_>,
+    owner: UserId,
+    id: MailboxId,
+) -> Result<(MailboxId, String), Error> {
     let (role, name): (Option<String>, String) = tx
         .query_row(
             "SELECT role, name FROM mail_mailboxes WHERE owner_id = ?1 AND id = ?2",
@@ -987,7 +1006,7 @@ fn label_and_nested(
     Ok(labels)
 }
 
-fn role_id(tx: &Transaction<'_>, owner: UserId, role: Role) -> Result<MailboxId, Error> {
+pub(crate) fn role_id(tx: &Transaction<'_>, owner: UserId, role: Role) -> Result<MailboxId, Error> {
     Ok(tx.query_row(
         "SELECT id FROM mail_mailboxes WHERE owner_id = ?1 AND role = ?2",
         (owner.as_uuid(), role.as_str()),
@@ -1004,7 +1023,7 @@ fn messages_in(tx: &Transaction<'_>, mailbox: MailboxId) -> Result<Vec<MessageId
         .collect::<Result<_, _>>()?)
 }
 
-fn next_modseq(tx: &Transaction<'_>, owner: UserId) -> Result<i64, Error> {
+pub(crate) fn next_modseq(tx: &Transaction<'_>, owner: UserId) -> Result<i64, Error> {
     tx.query_row(
         "UPDATE mail_accounts SET modseq = modseq + 1 WHERE owner_id = ?1 RETURNING modseq",
         [owner.as_uuid()],
@@ -1017,7 +1036,12 @@ fn next_modseq(tx: &Transaction<'_>, owner: UserId) -> Result<i64, Error> {
 
 /// Marks one of `owner`'s messages as changing, for the Maildir and for
 /// telling what changed. Someone else's is refused as if it weren't there.
-fn touch(tx: &Transaction<'_>, owner: UserId, id: MessageId, modseq: i64) -> Result<(), Error> {
+pub(crate) fn touch(
+    tx: &Transaction<'_>,
+    owner: UserId,
+    id: MessageId,
+    modseq: i64,
+) -> Result<(), Error> {
     let found = tx.execute(
         "UPDATE mail_messages SET modseq = ?3 WHERE id = ?1 AND owner_id = ?2",
         (id.as_uuid(), owner.as_uuid(), modseq),
@@ -1039,7 +1063,12 @@ fn owner_of(tx: &Transaction<'_>, id: MessageId) -> Result<Option<UserId>, Error
         .optional()?)
 }
 
-fn set_flag(tx: &Transaction<'_>, id: MessageId, flag: Flag, on: bool) -> Result<(), Error> {
+pub(crate) fn set_flag(
+    tx: &Transaction<'_>,
+    id: MessageId,
+    flag: Flag,
+    on: bool,
+) -> Result<(), Error> {
     tx.execute(
         &format!(
             "UPDATE mail_messages SET {} = ?2 WHERE id = ?1",
@@ -1051,7 +1080,7 @@ fn set_flag(tx: &Transaction<'_>, id: MessageId, flag: Flag, on: bool) -> Result
 }
 
 /// Works out which mailboxes a message ends up in, and puts it there.
-fn arrange(
+pub(crate) fn arrange(
     tx: &Transaction<'_>,
     owner: UserId,
     id: MessageId,
@@ -1159,7 +1188,7 @@ fn arrange(
 
 /// Deletes one message for good, with its contents. The caller has already
 /// noted the change.
-fn delete(tx: &Transaction<'_>, id: MessageId) -> Result<(), Error> {
+pub(crate) fn delete(tx: &Transaction<'_>, id: MessageId) -> Result<(), Error> {
     let (thread, removed): (ThreadId, bool) = tx.query_row(
         "SELECT thread_id, removed_at IS NOT NULL FROM mail_messages WHERE id = ?1",
         [id.as_uuid()],
@@ -1174,7 +1203,7 @@ fn delete(tx: &Transaction<'_>, id: MessageId) -> Result<(), Error> {
     Ok(())
 }
 
-fn role_from(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<Role>> {
+pub(crate) fn role_from(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<Role>> {
     let role: Option<String> = row.get(column)?;
     Ok(role.and_then(|role| Role::parse(&role)))
 }
@@ -1183,7 +1212,22 @@ pub(crate) fn hash_from(row: &Row<'_>, column: usize) -> rusqlite::Result<Conten
     Ok(ContentHash(row.get(column)?))
 }
 
-fn message_from(row: &Row<'_>) -> rusqlite::Result<Message> {
+/// What [`message_from`] reads, of `mail_messages m`.
+pub(crate) const MESSAGE_COLUMNS: &str =
+    "m.id, m.thread_id, m.blob, m.size, m.received_at, m.details, m.reader,
+     m.seen, m.starred, m.answered, m.forwarded, m.draft,
+     (SELECT group_concat(hex(p.mailbox_id)) FROM mail_placements p WHERE p.message_id = m.id)";
+
+/// The mailboxes in a list of IDs that SQLite joined.
+pub(crate) fn mailbox_ids(joined: Option<&str>) -> BTreeSet<MailboxId> {
+    joined
+        .into_iter()
+        .flat_map(|ids| ids.split(','))
+        .filter_map(|id| id.parse().ok())
+        .collect()
+}
+
+pub(crate) fn message_from(row: &Row<'_>) -> rusqlite::Result<Message> {
     let details: Option<String> = row.get(5)?;
     let given_up = row.get::<_, Option<u32>>(6)?.is_some();
     let mut flags = BTreeSet::new();
@@ -1200,11 +1244,7 @@ fn message_from(row: &Row<'_>) -> rusqlite::Result<Message> {
         size: row.get::<_, i64>(3)?.unsigned_abs(),
         received_at: row.get(4)?,
         flags,
-        mailboxes: mailboxes
-            .iter()
-            .flat_map(|ids| ids.split(','))
-            .filter_map(|id| id.parse().ok())
-            .collect(),
+        mailboxes: mailbox_ids(mailboxes.as_deref()),
         reading: match details.map(|json| serde_json::from_str(&json)) {
             Some(Ok(read)) => Reading::Done(Box::new(read)),
             _ if given_up => Reading::Failed,

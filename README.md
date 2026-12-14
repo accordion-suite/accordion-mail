@@ -1,17 +1,20 @@
 # Accordion Mail
 
-Mail for Accordion: mail at your own addresses, as in Gmail, kept on your own server. It's being built. So far it keeps messages, puts them in threads, mailboxes, and labels, and shows them as a Maildir. The web client, and sending and receiving mail, will follow.
+Mail for Accordion: mail at your own addresses, as in Gmail, kept on your own server. It's being built. So far it keeps messages, and you can read and organize them in the web app. Writing, searching, and sending and receiving mail will follow, so the module starts turned off.
 
 This repo is part of [Accordion](https://github.com/accordion-suite/accordion), a self-hosted, zero-telemetry replacement for Google Workspace. Please open issues in the [main repo](https://github.com/accordion-suite/accordion/issues).
 
 ## How it fits together
 
-Mail is a library crate, `accordion-mail`, that the server in the `accordion` repo will build in. It implements the `Module` trait from `accordion-module` ([decision 7](https://github.com/accordion-suite/accordion/blob/main/docs/decisions/0007-module-interface.md)). [Decision 44](https://github.com/accordion-suite/accordion/blob/main/docs/decisions/0044-the-mail-engine.md) explains the design and the order features are built in.
+Mail is a library crate, `accordion-mail`, that the server in the `accordion` repo builds in. It implements the `Module` trait from `accordion-module` ([decision 7](https://github.com/accordion-suite/accordion/blob/main/docs/decisions/0007-module-interface.md)). [Decision 44](https://github.com/accordion-suite/accordion/blob/main/docs/decisions/0044-the-mail-engine.md) explains the design and the order features are built in.
 
 - **Messages are kept whole, as they arrived** (`src/store.rs`), in core's storage by the hash of their contents, so backups and damage checks cover them. Each counts toward its owner's storage limit. Core saves a message's contents and runs Mail's own statements in one transaction (`Storage::store_for`), so `deliver` returns only once both are safe on disk.
 - **A message can be in several mailboxes,** as with Gmail's labels. Everyone has Inbox, Drafts, Sent, Archive, Spam, and Trash, and makes labels of their own. A slash nests one label in another. A message is always in at least one mailbox: taken out of its last one, it goes to Archive. Spam and Trash take it out of the rest, and remember where it was.
 - **Messages are read in the sandbox** (`src/message.rs`), since anyone can send one. The server's own program answers `mail-read` there with who the message is from and to, its subject, what it replies to, the start of its text, and its attachments. `src/reader.rs` reads new messages in the background. One that can't be read is still kept, whole.
 - **Threads come from message IDs** (`src/threads.rs`): a message joins the thread of any message it replies to, if the subject matches apart from `Re:` and the like. They join up in whatever order messages arrive.
+- **Lists show conversations** (`src/conversations.rs`), with a row for each that has a message in the mailbox, newest first. A change to some returns how each message was, which is all that undoing it takes.
+- **A message's page can't run or fetch anything** (`src/show.rs`). The sandbox answers `mail-show` with the message's HTML, written again from a list of tags and attributes that are known to be safe, with anything that names an address taken out of its styles. The server sends it with a policy that allows no scripts and no other server, and the web app shows it in a frame with scripts off.
+- **The web app uses a JSON API** (`src/api.rs`), at `/api/mail`. A test checks that nobody reaches anyone else's mail through any address in it.
 - **A Maildir shows everything** (`src/maildir.rs`), in `storage/mail/<username>/` in the data folder, laid out as Dovecot and Courier do (Maildir++). Each file is a hard link to the stored message, so it takes no extra space, with the message's flags in its name. Accordion writes it and never reads it back. A change to a message notes it in the same transaction, and the Maildir follows, so a crash leaves only work to repeat.
 
 ## Building

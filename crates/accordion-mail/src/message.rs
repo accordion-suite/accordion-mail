@@ -8,8 +8,10 @@
 
 use std::io::{Read as _, Write as _};
 
-use mail_parser::{AddressList, Message, MessageParser, TextList};
+use mail_parser::{AddressList, Message, MessageParser, PartKind, TextList};
 use serde::{Deserialize, Serialize};
+
+use crate::show::shown_ids;
 
 /// The command the server's program answers, with the message on standard
 /// input.
@@ -17,7 +19,7 @@ pub const COMMAND: &str = "mail-read";
 
 /// The version of what reads messages. Raise it when it finds something it
 /// didn't before, and every message is read again.
-pub const READER: u32 = 1;
+pub const READER: u32 = 2;
 
 /// The largest message Mail keeps. Most servers stop at 25 to 50 MB.
 pub const MAX_MESSAGE: u64 = 64 * 1024 * 1024;
@@ -77,6 +79,10 @@ pub struct Attachment {
     pub size: u64,
     /// The ID the message's own text shows it by, such as a picture in it.
     pub content_id: Option<String>,
+    /// Whether the text shows it, so it needn't be listed under the
+    /// message.
+    #[serde(default)]
+    pub shown: bool,
 }
 
 /// Reads a message. `None` if it's too broken to read at all.
@@ -104,17 +110,48 @@ pub fn read(contents: &[u8]) -> Option<Read> {
             to: people(message.to()),
             cc: people(message.cc()),
             bcc: people(message.bcc()),
-            preview: message
-                .body_preview(MAX_PREVIEW)
-                .map(|preview| one_line(&preview))
-                .unwrap_or_default(),
+            preview: preview(&message),
             attachments: attachments(&message),
         }
         .shortened(),
     )
 }
 
+/// The start of what the sender wrote themselves, without what they reply
+/// to, as far as plain text tells the two apart.
+fn preview(message: &Message<'_>) -> String {
+    let own = message
+        .text_body()
+        .next()
+        .filter(|part| matches!(part.kind(), PartKind::Text))
+        .and_then(|part| {
+            let text = part.text()?;
+            let mut kept = String::new();
+            let mut lines = text.lines().peekable();
+            while let Some(line) = lines.next() {
+                let quoted_next = lines.peek().is_some_and(|next| next.starts_with('>'));
+                let introduces = quoted_next && line.trim_end().ends_with(':');
+                if !line.starts_with('>') && !introduces {
+                    kept.push_str(line);
+                    kept.push(' ');
+                }
+                if kept.len() > MAX_PREVIEW * 8 {
+                    break;
+                }
+            }
+            let kept = one_line(&kept);
+            (!kept.is_empty()).then(|| kept.chars().take(MAX_PREVIEW).collect())
+        });
+    own.unwrap_or_else(|| {
+        message
+            .body_preview(MAX_PREVIEW)
+            .map(|preview| one_line(&preview))
+            .unwrap_or_default()
+    })
+}
+
 fn attachments(message: &Message<'_>) -> Vec<Attachment> {
+    let shown = shown_ids(message);
     message
         .attachments()
         .take(MAX_LISTED)
@@ -132,6 +169,9 @@ fn attachments(message: &Message<'_>) -> Vec<Attachment> {
             },
             size: part.decoded_len() as u64,
             content_id: part.content_id().map(str::to_owned),
+            shown: part
+                .content_id()
+                .is_some_and(|id| shown.iter().any(|shown| shown == id)),
         })
         .collect()
 }
@@ -227,6 +267,32 @@ fn shorten(text: &mut String) {
 /// Answers [`COMMAND`]: reads the message on standard input, and writes
 /// what it says as JSON. Returns the exit code.
 pub fn main() -> i32 {
+    answer(|contents| {
+        let read = read(contents).ok_or("it isn't a message")?;
+        Ok(serde_json::to_vec(&read).expect("what a message says is JSON"))
+    })
+}
+
+/// The command that writes one file in a message, named by the number its
+/// [`Attachment::part`] gives.
+pub const PART_COMMAND: &str = "mail-part";
+
+/// Answers [`PART_COMMAND`]: writes one part of the message on standard
+/// input, decoded. Returns the exit code.
+pub fn part_main(mut args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    let number = args.next().and_then(|arg| arg.to_str()?.parse().ok());
+    answer(|contents| {
+        let message = MessageParser::default().parse(contents);
+        number
+            .zip(message.as_ref())
+            .and_then(|(number, message)| Some(message.part(number)?.decoded().into_owned()))
+            .ok_or("the message has no such part")
+    })
+}
+
+/// Reads the message on standard input, and writes what `with` makes of it.
+/// Returns the exit code.
+pub(crate) fn answer(with: impl FnOnce(&[u8]) -> Result<Vec<u8>, &'static str>) -> i32 {
     let mut contents = Vec::new();
     if let Err(err) = std::io::stdin()
         .take(MAX_MESSAGE)
@@ -235,15 +301,17 @@ pub fn main() -> i32 {
         eprintln!("couldn't read the message: {err}");
         return 1;
     }
-    let Some(read) = read(&contents) else {
-        eprintln!("it isn't a message");
-        return 1;
+    let answer = match with(&contents) {
+        Ok(answer) => answer,
+        Err(why) => {
+            eprintln!("{why}");
+            return 1;
+        }
     };
-    let json = serde_json::to_vec(&read).expect("what a message says is JSON");
-    match std::io::stdout().write_all(&json) {
+    match std::io::stdout().write_all(&answer) {
         Ok(()) => 0,
         Err(err) => {
-            eprintln!("couldn't write what the message says: {err}");
+            eprintln!("couldn't write the answer: {err}");
             1
         }
     }
@@ -285,6 +353,36 @@ mod tests {
         assert_eq!(read.attachments[0].name.as_deref(), Some("map.png"));
         assert_eq!(read.attachments[0].content_type, "image/png");
         assert_eq!(read.attachments[0].size, 5);
+        assert!(!read.attachments[0].shown);
+    }
+
+    #[test]
+    fn previews_what_the_sender_wrote() {
+        for (text, preview) in [
+            (
+                "Yes!\r\n\r\nOn Sunday, Kim wrote:\r\n> Shall we?\r\n",
+                "Yes!",
+            ),
+            ("> Shall we?\r\nYes!\r\n", "Yes!"),
+            // Nothing of their own, so what's there.
+            ("> Shall we?\r\n", "> Shall we?"),
+        ] {
+            let message = format!("Content-Type: text/plain\r\n\r\n{text}");
+            assert_eq!(read(message.as_bytes()).unwrap().preview, preview);
+        }
+    }
+
+    #[test]
+    fn tells_pictures_in_the_text_from_attachments() {
+        let read = read(
+            b"Content-Type: multipart/related; boundary=b\r\n\r\n\
+              --b\r\nContent-Type: text/html\r\n\r\n<img src='cid:a%40x'>\r\n\
+              --b\r\nContent-Type: image/png\r\nContent-ID: <a@x>\r\n\r\na\r\n\
+              --b\r\nContent-Type: image/png\r\nContent-ID: <b@x>\r\n\r\nb\r\n--b--\r\n",
+        )
+        .unwrap();
+        let shown: Vec<bool> = read.attachments.iter().map(|file| file.shown).collect();
+        assert_eq!(shown, [true, false]);
     }
 
     #[test]

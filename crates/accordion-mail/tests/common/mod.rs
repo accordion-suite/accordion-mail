@@ -9,7 +9,7 @@ use std::time::Duration;
 use accordion_core::coedit::{CoEditing, Timing};
 use accordion_core::db::Database;
 use accordion_core::events::Events;
-use accordion_core::identity::{Identity, NewUser};
+use accordion_core::identity::{AuthMethod, Client, Identity, NewUser};
 use accordion_core::live::Live;
 use accordion_core::packs::Packs;
 use accordion_core::storage::Storage;
@@ -20,13 +20,20 @@ use accordion_core::transcripts::Transcripts;
 use accordion_mail::{Mail, Message, New, Reading, Store};
 use accordion_module::{Module, Services, Stopping};
 use accordion_types::{MessageId, Role, UserId};
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tower::ServiceExt;
 
 pub struct Server {
     pub dir: tempfile::TempDir,
     running: Option<(watch::Sender<bool>, JoinHandle<()>)>,
-    /// Whether Mail can read messages, or its sandbox is missing.
+    /// Mail's API, while it runs.
+    router: Router,
     pub services: Services,
     pub store: Store,
     pub alex: UserId,
@@ -101,6 +108,7 @@ pub async fn start_with(sandbox: &str) -> Server {
         services,
         dir,
         running: None,
+        router: Router::new(),
     };
     server.start_mail().await;
     server
@@ -128,6 +136,7 @@ impl Server {
             .start(self.services.clone(), Stopping::new(stopping))
             .await
             .unwrap();
+        self.router = Router::new().nest("/api/mail", started.routes.api.unwrap());
         self.running = Some((stop, tokio::spawn(started.background.unwrap())));
     }
 
@@ -145,6 +154,58 @@ impl Server {
             self.stop_mail().await;
         }
         self.start_mail().await;
+    }
+
+    /// Signs `person` in, and returns what their requests carry.
+    pub async fn sign_in(&self, person: UserId) -> String {
+        let (token, _) = self
+            .services
+            .identity
+            .create_session(person, Client::App, "Laptop", AuthMethod::Password)
+            .await
+            .unwrap();
+        format!("Bearer {}", token.as_str())
+    }
+
+    /// Sends one request, and returns the whole answer.
+    pub async fn send(
+        &self,
+        bearer: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("/api/mail{path}"))
+            .header("content-type", "application/json");
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", bearer);
+        }
+        let body = body.map_or_else(Body::empty, |json| Body::from(json.to_string()));
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        (parts.status, parts.headers, bytes.to_vec())
+    }
+
+    /// Sends one request, and returns the JSON it answers with.
+    pub async fn api(
+        &self,
+        bearer: &str,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let (status, _, bytes) = self.send(Some(bearer), method, path, body.as_ref()).await;
+        let value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, value)
     }
 
     pub async fn deliver(&self, owner: UserId, message: &str) -> MessageId {
