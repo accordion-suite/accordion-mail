@@ -1,7 +1,7 @@
 //! Conversations: what a list shows, and changing whole ones at once.
 //!
-//! A list is one of a person's mailboxes, or everything they starred, with
-//! a row for each conversation that has a message there, newest first. The
+//! A list is one of a person's mailboxes, everything they starred, or
+//! everything, with a row for each conversation that has a message there, newest first. The
 //! row tells of the whole conversation, such as their own replies, which
 //! are in Sent. Messages in Trash and Spam show only in those, so deleting
 //! one message of a conversation takes it out of sight.
@@ -39,6 +39,8 @@ pub const MAX_CHANGED: usize = 1000;
 pub enum View {
     Mailbox(MailboxId),
     Starred,
+    /// Everything that isn't in Trash or Spam.
+    All,
 }
 
 /// A place in a list, for what comes after it: when the newest message a
@@ -199,7 +201,9 @@ impl Store {
             .read(move |conn| {
                 // Walks from the newest message in the list, and takes the
                 // ones that are the newest of their conversation there, so
-                // it reads no further than it shows.
+                // it reads no further than it shows. Naming the index keeps
+                // SQLite from going through every newer message for each,
+                // which takes minutes with 100,000.
                 let sql = match view {
                     View::Mailbox(_) => {
                         "SELECT m.thread_id, p.received_at, p.message_id
@@ -207,8 +211,8 @@ impl Store {
                          WHERE p.mailbox_id = ?2 AND m.owner_id = ?1
                            AND (p.received_at, p.message_id) < (?3, ?4)
                            AND NOT EXISTS (
-                               SELECT 1 FROM mail_messages n
-                               JOIN mail_placements q
+                               SELECT 1 FROM mail_messages n INDEXED BY mail_messages_thread
+                               CROSS JOIN mail_placements q
                                    ON q.message_id = n.id AND q.mailbox_id = p.mailbox_id
                                WHERE n.owner_id = m.owner_id AND n.thread_id = m.thread_id
                                  AND (q.received_at, q.message_id) > (p.received_at, p.message_id))
@@ -219,16 +223,27 @@ impl Store {
                          WHERE m.owner_id = ?1 AND ?2 IS NULL AND m.starred = 1
                            AND m.removed_at IS NULL AND (m.received_at, m.id) < (?3, ?4)
                            AND NOT EXISTS (
-                               SELECT 1 FROM mail_messages n
+                               SELECT 1 FROM mail_messages n INDEXED BY mail_messages_thread
                                WHERE n.owner_id = m.owner_id AND n.thread_id = m.thread_id
                                  AND n.starred = 1 AND n.removed_at IS NULL
+                                 AND (n.received_at, n.id) > (m.received_at, m.id))
+                         ORDER BY m.received_at DESC, m.id DESC LIMIT ?5"
+                    }
+                    View::All => {
+                        "SELECT m.thread_id, m.received_at, m.id FROM mail_messages m
+                         WHERE m.owner_id = ?1 AND ?2 IS NULL
+                           AND m.removed_at IS NULL AND (m.received_at, m.id) < (?3, ?4)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM mail_messages n INDEXED BY mail_messages_thread
+                               WHERE n.owner_id = m.owner_id AND n.thread_id = m.thread_id
+                                 AND n.removed_at IS NULL
                                  AND (n.received_at, n.id) > (m.received_at, m.id))
                          ORDER BY m.received_at DESC, m.id DESC LIMIT ?5"
                     }
                 };
                 let mailbox = match view {
                     View::Mailbox(id) => Some(id.as_uuid()),
-                    View::Starred => None,
+                    View::Starred | View::All => None,
                 };
                 let (at, id) = match after {
                     Some(Place(at, id)) => (at, id.as_uuid().as_bytes().to_vec()),
@@ -417,7 +432,7 @@ impl Store {
 }
 
 /// The messages of `threads` that `view` shows, oldest first.
-fn messages_of(
+pub(crate) fn messages_of(
     conn: &Connection,
     owner: UserId,
     threads: &[ThreadId],
@@ -425,7 +440,7 @@ fn messages_of(
 ) -> Result<BTreeMap<ThreadId, Vec<Message>>, Error> {
     let removed = shows_removed(conn, owner, view)?;
     let mut find = conn.prepare_cached(&format!(
-        "SELECT {MESSAGE_COLUMNS} FROM mail_messages m
+        "SELECT {MESSAGE_COLUMNS} FROM mail_messages m INDEXED BY mail_messages_thread
          WHERE m.owner_id = ?1 AND m.thread_id = ?2
            AND CASE WHEN ?3 IS NULL THEN m.removed_at IS NULL
                ELSE EXISTS (SELECT 1 FROM mail_placements p
@@ -453,7 +468,11 @@ fn messages_of(
 
 /// The mailbox `view` shows, if it's Trash or Spam. A mailbox that isn't
 /// `owner`'s is refused.
-fn shows_removed(conn: &Connection, owner: UserId, view: View) -> Result<Option<MailboxId>, Error> {
+pub(crate) fn shows_removed(
+    conn: &Connection,
+    owner: UserId,
+    view: View,
+) -> Result<Option<MailboxId>, Error> {
     let View::Mailbox(id) = view else {
         return Ok(None);
     };

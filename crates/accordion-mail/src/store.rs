@@ -31,7 +31,7 @@ use tokio::sync::Notify;
 
 use crate::maildir::{self, folder_name};
 use crate::message::{MAX_MESSAGE, READER, Read};
-use crate::{MIGRATIONS, OWNER, drafts, threads};
+use crate::{MIGRATIONS, OWNER, drafts, threads, words};
 
 /// The longest label, in characters, with the labels it's nested in.
 const MAX_LABEL: usize = 200;
@@ -182,6 +182,9 @@ pub enum Error {
 
     #[error(transparent)]
     Database(#[from] db::Error),
+
+    #[error(transparent)]
+    Index(#[from] accordion_core::texts::Error),
 }
 
 impl From<rusqlite::Error> for Error {
@@ -336,6 +339,10 @@ pub struct Store {
     pub(crate) outgoing: Arc<Notify>,
     /// Rung when the Maildir may be behind.
     pub(crate) changed: Arc<Notify>,
+    /// The words in everyone's messages ([`crate::words`]).
+    pub(crate) index: Database,
+    /// Rung when the index may be behind.
+    pub(crate) reworded: Arc<Notify>,
 }
 
 impl Store {
@@ -362,6 +369,8 @@ impl Store {
             unread: Arc::default(),
             outgoing: Arc::default(),
             changed: Arc::default(),
+            index: words::open(services).await?,
+            reworded: Arc::default(),
         })
     }
 
@@ -369,7 +378,12 @@ impl Store {
     /// their open browsers and apps.
     pub(crate) fn tell(&self, owner: UserId) {
         self.changed.notify_one();
-        self.live.send(Hint::person(HINT, owner));
+        self.reworded.notify_one();
+        self.hint(HINT, owner);
+    }
+
+    pub(crate) fn hint(&self, kind: &'static str, owner: UserId) {
+        self.live.send(Hint::person(kind, owner));
     }
 
     /// Keeps a new message for `owner`. When this returns, the message is
@@ -789,17 +803,18 @@ impl Store {
                     return Ok(None); // Deleted meanwhile.
                 };
                 let modseq = next_modseq(tx, owner)?;
-                let details = serde_json::to_string(&read).expect("what a message says is JSON");
                 tx.execute(
-                    "UPDATE mail_messages SET details = ?2, reader = ?3, modseq = ?4 WHERE id = ?1",
-                    (id.as_uuid(), details, READER, modseq),
+                    "UPDATE mail_messages SET modseq = ?2 WHERE id = ?1",
+                    (id.as_uuid(), modseq),
                 )?;
+                drafts::keep_details(tx, id, &read)?;
                 threads::join(tx, owner, id, &read, modseq)?;
                 Ok::<_, Error>(Some(owner))
             })
             .await?;
         if let Some(owner) = owner {
-            self.live.send(Hint::person(HINT, owner));
+            self.reworded.notify_one();
+            self.hint(HINT, owner);
         }
         Ok(())
     }
@@ -1118,6 +1133,13 @@ pub(crate) fn set_flag(
         ),
         (id.as_uuid(), on),
     )?;
+    if on && flag == Flag::Seen {
+        // It's no longer news, even if it's marked unread again.
+        tx.execute(
+            "UPDATE mail_messages SET bell = NULL WHERE id = ?1 AND bell IS NOT NULL",
+            [id.as_uuid()],
+        )?;
+    }
     Ok(())
 }
 
@@ -1244,14 +1266,19 @@ pub(crate) fn delete(tx: &Transaction<'_>, id: MessageId) -> Result<(), Error> {
 
 /// Deletes one message for good, wherever it is.
 pub(crate) fn erase(tx: &Transaction<'_>, id: MessageId) -> Result<(), Error> {
-    let thread = tx.query_row(
-        "SELECT thread_id FROM mail_messages WHERE id = ?1",
+    let (owner, thread) = tx.query_row(
+        "SELECT owner_id, thread_id FROM mail_messages WHERE id = ?1",
         [id.as_uuid()],
-        |row| Ok(ThreadId::from_uuid(row.get(0)?)),
+        |row| {
+            Ok((
+                UserId::from_uuid(row.get(0)?),
+                ThreadId::from_uuid(row.get(1)?),
+            ))
+        },
     )?;
     drafts::release_all(tx, id)?;
     tx.execute("DELETE FROM mail_messages WHERE id = ?1", [id.as_uuid()])?;
-    threads::forget_if_empty(tx, thread)?;
+    threads::forget_if_empty(tx, owner, thread)?;
     Ok(())
 }
 
@@ -1269,6 +1296,9 @@ pub(crate) const MESSAGE_COLUMNS: &str =
     "m.id, m.thread_id, m.blob, m.size, m.received_at, m.details, m.reader,
      m.seen, m.starred, m.answered, m.forwarded, m.draft,
      (SELECT group_concat(hex(p.mailbox_id)) FROM mail_placements p WHERE p.message_id = m.id)";
+
+/// How many columns that is, for a query that adds its own.
+pub(crate) const MESSAGE_COLUMN_COUNT: usize = 13;
 
 /// The mailboxes in a list of IDs that SQLite joined.
 pub(crate) fn mailbox_ids(joined: Option<&str>) -> BTreeSet<MailboxId> {

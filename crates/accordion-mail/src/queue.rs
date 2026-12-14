@@ -19,6 +19,7 @@ use accordion_types::{MessageId, ThreadId, UserId};
 
 use crate::OWNER;
 use crate::addresses::Addresses;
+use crate::bell::ring;
 use crate::compose::{Letter, without_bcc};
 use crate::drafts::keep_details;
 use crate::message::{Person, Read};
@@ -326,6 +327,7 @@ impl Queue {
                     let modseq = insert(tx, owner, insertion)?;
                     let inbox = BTreeSet::from([role_id(tx, owner, Role::Inbox)?]);
                     arrange(tx, owner, id, &inbox, &BTreeSet::new())?;
+                    ring(tx, id)?;
                     if let Some(read) = &read {
                         keep_details(tx, id, read)?;
                         threads::join(tx, owner, id, read, modseq)?;

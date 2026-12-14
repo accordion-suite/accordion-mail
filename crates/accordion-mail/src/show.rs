@@ -379,6 +379,11 @@ fn is(list: &[&str], name: &str) -> bool {
     list.contains(&name)
 }
 
+/// Whether a tag is left out with everything inside it.
+pub(crate) fn is_dropped(name: &str) -> bool {
+    name == "style" || is(DROPPED, name)
+}
+
 fn write_html(shown: &mut Shown, text: &str, pictures: &mut Pictures) {
     let html = Html::parse_document(text);
     let sheets: Vec<String> = html
@@ -418,7 +423,7 @@ fn write_html(shown: &mut Shown, text: &str, pictures: &mut Pictures) {
                 Node::Text(text) if dropped == 0 => escape_into(&mut shown.html, text),
                 Node::Element(element) => {
                     let name = element.name();
-                    if name == "style" || is(DROPPED, name) {
+                    if is_dropped(name) {
                         dropped += 1;
                     }
                     depth += 1;
@@ -446,7 +451,7 @@ fn write_html(shown: &mut Shown, text: &str, pictures: &mut Pictures) {
                         }
                     }
                     depth -= 1;
-                    if name == "style" || is(DROPPED, name) {
+                    if is_dropped(name) {
                         dropped -= 1;
                     }
                 }
@@ -621,7 +626,7 @@ fn quoted_end(html: &Html) -> Option<NodeId> {
                 }
                 Node::Element(element) => {
                     let name = element.name();
-                    if name == "style" || is(DROPPED, name) {
+                    if is_dropped(name) {
                         dropped += 1;
                     } else if inside.is_none() {
                         if name == "img" {

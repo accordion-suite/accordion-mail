@@ -2,8 +2,10 @@
 //! signed-in person's own: someone else's message or label is "not found".
 //!
 //! A list is named by the mailbox it shows: `inbox`, `drafts`, `sent`,
-//! `archive`, `spam`, `trash`, `starred`, or a label's ID.
+//! `archive`, `spam`, `trash`, `starred`, `all` (everything but Trash and
+//! Spam), or a label's ID.
 
+mod bell;
 mod writing;
 
 use std::collections::BTreeSet;
@@ -11,6 +13,7 @@ use std::sync::Arc;
 
 use accordion_core::identity::Identity;
 use accordion_core::storage::{self, Storage};
+use accordion_core::texts::Words;
 use accordion_core::thumbnails::Thumbnails;
 use accordion_module::auth::actor;
 use accordion_module::{ApiError, Authenticated};
@@ -31,6 +34,7 @@ use crate::addresses::Addresses;
 use crate::conversations::{Change, Chosen, Conversation, MAX_CHANGED, Place, View, Was};
 use crate::message::{Attachment, PART_COMMAND, Person, Read};
 use crate::queue::Undelivered;
+use crate::search::{Found, Wanted, Who};
 use crate::show::{self, Shown, picture_type};
 use crate::store::{Error, Flag, Message, Reading, Role, Store};
 
@@ -93,6 +97,7 @@ pub(crate) fn routes(state: MailState) -> Router {
         .route("/messages/{id}/parts/{part}", get(part))
         .route("/messages/{id}/parts/{part}/save", post(save_part))
         .merge(writing::routes())
+        .merge(bell::routes())
         .with_state(state)
 }
 
@@ -109,7 +114,7 @@ impl From<Error> for ApiError {
             Error::DraftChanged => StatusCode::PRECONDITION_FAILED,
             Error::TooLarge | Error::FilesTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Storage(err) => return err.into(),
-            Error::Database(_) => {
+            Error::Database(_) | Error::Index(_) => {
                 tracing::error!("mail error: {err}");
                 return Self::server_problem();
             }
@@ -218,6 +223,7 @@ struct List {
     view: View,
     sent: MailboxId,
     drafts: MailboxId,
+    inbox: MailboxId,
     /// Inbox and the rest, which aren't shown as labels.
     roles: BTreeSet<MailboxId>,
 }
@@ -232,6 +238,7 @@ async fn list(state: &MailState, owner: UserId, name: &str) -> Result<List, ApiE
     };
     let view = match (name, Role::parse(name)) {
         ("starred", _) => View::Starred,
+        ("all", _) => View::All,
         (_, Some(role)) => View::Mailbox(with(role)?),
         (id, None) => View::Mailbox(id.parse().map_err(|_| Error::NoMailbox)?),
     };
@@ -239,6 +246,7 @@ async fn list(state: &MailState, owner: UserId, name: &str) -> Result<List, ApiE
         view,
         sent: with(Role::Sent)?,
         drafts: with(Role::Drafts)?,
+        inbox: with(Role::Inbox)?,
         roles: roles.into_values().collect(),
     })
 }
@@ -247,6 +255,12 @@ impl List {
     /// Whether the person wrote it themselves.
     fn is_own(&self, message: &Message) -> bool {
         message.mailboxes.contains(&self.sent) || message.mailboxes.contains(&self.drafts)
+    }
+
+    fn in_inbox(&self, messages: &[Message]) -> bool {
+        messages
+            .iter()
+            .any(|message| message.mailboxes.contains(&self.inbox))
     }
 
     /// The labels on any of `messages`.
@@ -269,6 +283,68 @@ struct ListQuery {
     list: String,
     /// The `next` of the page before.
     after: Option<String>,
+    /// Words to find.
+    #[serde(default)]
+    q: String,
+    /// An address, or words in someone's name or address.
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    to: String,
+    /// Times as `2026-12-14T00:00:00.000Z`: from the first, and before the
+    /// second.
+    since: Option<String>,
+    until: Option<String>,
+    #[serde(default)]
+    unread: bool,
+    #[serde(default)]
+    starred: bool,
+    /// Only with files attached.
+    #[serde(default)]
+    files: bool,
+}
+
+impl ListQuery {
+    async fn wanted(&self, addresses: &Addresses) -> Result<Wanted, ApiError> {
+        let hosts = addresses.hosts().await?;
+        let who = |typed: &str| {
+            let typed = typed.trim();
+            let words = Words::parse(typed);
+            match typed.to_lowercase().rsplit_once('@') {
+                // Someone on this server is the same person at every name
+                // it has had.
+                Some((name, host)) if hosts.contains(host) => Some(Who::At(
+                    hosts.iter().map(|host| format!("{name}@{host}")).collect(),
+                )),
+                Some((name, host)) if !name.is_empty() && !host.is_empty() => {
+                    Some(Who::At(vec![typed.to_lowercase()]))
+                }
+                _ if words.is_empty() => None,
+                _ => Some(Who::Named(words)),
+            }
+        };
+        for time in self.since.iter().chain(&self.until) {
+            let shape = "0000-00-00T00:00:00.000Z";
+            let fits = time.len() == shape.len()
+                && time.chars().zip(shape.chars()).all(|(c, like)| match like {
+                    '0' => c.is_ascii_digit(),
+                    like => c == like,
+                });
+            if !fits {
+                return Err(bad_request("That isn't a time Mail can read."));
+            }
+        }
+        Ok(Wanted {
+            words: Words::parse(&self.q),
+            from: who(&self.from),
+            to: who(&self.to),
+            unread: self.unread,
+            starred: self.starred,
+            files: self.files,
+            since: self.since.clone(),
+            until: self.until.clone(),
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -300,6 +376,27 @@ struct ConversationView {
     /// The draft, when that's all there is to it.
     draft_id: Option<MessageId>,
     labels: Vec<MailboxId>,
+    /// Whether any of it is in Inbox, which a search shows.
+    inbox: bool,
+    /// What a search found in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    found: Option<FoundView>,
+}
+
+#[derive(Serialize)]
+struct FoundView {
+    /// The newest message that has everything asked for.
+    message: MessageId,
+    /// Its text around the words, unless they're in the subject or
+    /// someone's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<Vec<PieceView>>,
+}
+
+#[derive(Serialize)]
+struct PieceView {
+    text: String,
+    matched: bool,
 }
 
 /// Someone who wrote in a conversation.
@@ -343,13 +440,17 @@ impl ConversationView {
                 }),
             }
         }
-        let own_list = match list.view {
-            View::Mailbox(id) if id == list.sent || id == list.drafts => Some(id),
-            _ => None,
-        };
+        // Among everything, what nobody has answered yet shows who it's to
+        // as well.
+        let alone = list.view == View::All && messages.iter().all(|one| list.is_own(one));
         let to = messages
             .iter()
-            .rfind(|message| own_list.is_some_and(|id| message.mailboxes.contains(&id)))
+            .rfind(|message| match list.view {
+                View::Mailbox(id) if id == list.sent || id == list.drafts => {
+                    message.mailboxes.contains(&id)
+                }
+                _ => alone,
+            })
             .and_then(read)
             .map(|read| {
                 let to = [&read.to, &read.cc, &read.bcc];
@@ -394,17 +495,38 @@ impl ConversationView {
                 _ => None,
             },
             labels: list.labels(messages),
+            inbox: list.in_inbox(messages),
+            found: None,
+        }
+    }
+
+    fn found(list: &List, found: Found) -> Self {
+        Self {
+            found: Some(FoundView {
+                message: found.message,
+                line: found.line.map(|line| {
+                    line.into_iter()
+                        .map(|piece| PieceView {
+                            text: piece.text,
+                            matched: piece.matched,
+                        })
+                        .collect()
+                }),
+            }),
+            ..Self::new(list, found.conversation)
         }
     }
 }
 
-/// `GET /conversations?in=…`: a page of a list, newest first.
+/// `GET /conversations?in=…`: a page of a list, newest first. The rest of
+/// the query narrows it to conversations with a message that has all of it.
 async fn conversations(
     State(state): State<MailState>,
     Authenticated(me): Authenticated,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<ConversationsView>, ApiError> {
     let list = list(&state, me.user.id, &query.list).await?;
+    let wanted = query.wanted(&state.addresses).await?;
     let after = query
         .after
         .map(|after| {
@@ -413,15 +535,30 @@ async fn conversations(
         })
         .map(|place| place.ok_or_else(|| bad_request("That isn't a place in a list.")))
         .transpose()?;
-    let (found, next) = state
-        .store
-        .conversations(me.user.id, list.view, after, PAGE)
-        .await?;
+    let (conversations, next) = if wanted.is_empty() {
+        let (found, next) = state
+            .store
+            .conversations(me.user.id, list.view, after, PAGE)
+            .await?;
+        let rows = found.into_iter();
+        (
+            rows.map(|one| ConversationView::new(&list, one)).collect(),
+            next,
+        )
+    } else {
+        let (found, next) = state
+            .store
+            .find(me.user.id, list.view, wanted, after, PAGE)
+            .await?;
+        let rows = found.into_iter();
+        (
+            rows.map(|one| ConversationView::found(&list, one))
+                .collect(),
+            next,
+        )
+    };
     Ok(Json(ConversationsView {
-        conversations: found
-            .into_iter()
-            .map(|conversation| ConversationView::new(&list, conversation))
-            .collect(),
+        conversations,
         next: next.map(|Place(at, id)| format!("{at}_{id}")),
     }))
 }
@@ -437,6 +574,8 @@ struct OpenView {
     id: ThreadId,
     subject: String,
     labels: Vec<MailboxId>,
+    /// Whether any of it is in Inbox.
+    inbox: bool,
     /// Oldest first.
     messages: Vec<MessageView>,
 }
@@ -546,6 +685,7 @@ async fn conversation(
             .map(|read| read.subject.clone())
             .unwrap_or_default(),
         labels: list.labels(&messages),
+        inbox: list.in_inbox(&messages),
         messages: messages
             .into_iter()
             .map(|message| MessageView::new(&list, message, &undelivered))

@@ -37,7 +37,7 @@ fn shown(dir: &std::path::Path) -> Vec<(String, String)> {
     files(dir)
         .into_iter()
         .map(|file| {
-            let (path, flags) = file.split_once(":2,").unwrap();
+            let (path, flags) = file.split_once(":2,").unwrap_or_else(|| panic!("{file}"));
             let folder = path.split("cur/").next().unwrap().trim_end_matches('/');
             (folder.to_owned(), flags.to_owned())
         })

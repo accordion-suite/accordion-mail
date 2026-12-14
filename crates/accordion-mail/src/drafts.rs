@@ -648,9 +648,10 @@ pub(crate) fn keep_details(
     id: MessageId,
     read: &Read,
 ) -> rusqlite::Result<()> {
+    let files = read.attachments.iter().any(|file| !file.shown);
     tx.execute(
-        "UPDATE mail_messages SET details = ?2, reader = ?3 WHERE id = ?1",
-        (id.as_uuid(), json(read), READER),
+        "UPDATE mail_messages SET details = ?2, reader = ?3, files = ?4 WHERE id = ?1",
+        (id.as_uuid(), json(read), READER, files),
     )?;
     Ok(())
 }

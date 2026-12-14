@@ -274,6 +274,8 @@ impl Maildir {
                         })
                         .await
                         .map_err(Failed::from)?;
+                    // Their words go from the search index too.
+                    self.store.reworded.notify_one();
                 }
             }
         }

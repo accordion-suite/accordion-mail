@@ -9,6 +9,7 @@
 
 mod addresses;
 mod api;
+mod bell;
 mod compose;
 mod conversations;
 mod drafts;
@@ -16,18 +17,22 @@ mod maildir;
 pub mod message;
 mod queue;
 mod reader;
+mod search;
 pub mod show;
 mod store;
 mod threads;
+mod words;
 
 use std::ffi::{OsStr, OsString};
 
 use accordion_core::db::Migration;
 use accordion_module::{BoxFuture, Module, Routes, Services, StartError, Started, Stopping};
 
+pub use bell::Ringing;
 pub use conversations::{Change, Chosen, Conversation, Counted, Place, View, Was};
 pub use drafts::{Answers, Draft, How};
 pub use queue::Undelivered;
+pub use search::{Found, Wanted, Who};
 pub use store::{Error, Flag, Mailbox, Message, New, READ_TRIES, Reading, Role, Store};
 
 /// The name Mail's migrations are recorded under, and what it keeps in
@@ -41,6 +46,8 @@ static MIGRATIONS: &[Migration] = &[
     maildir::MIGRATION,
     conversations::MIGRATION,
     drafts::MIGRATION,
+    words::MIGRATION,
+    bell::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.
@@ -49,17 +56,19 @@ pub const COMMANDS: &[&str] = &[
     message::PART_COMMAND,
     show::COMMAND,
     show::QUOTE_COMMAND,
+    words::COMMAND,
 ];
 
 /// Answers the commands the server's program runs in the sandbox for Mail:
-/// reading a message, showing or quoting it, and taking a file out of it. Returns the
-/// exit code, or `None` if `command` isn't one of Mail's.
+/// reading a message and its words, showing or quoting it, and taking a
+/// file out of it. Returns the exit code, or `None` if `command` isn't one of Mail's.
 pub fn answer(command: &OsStr, args: impl Iterator<Item = OsString>) -> Option<i32> {
     match command.to_str()? {
         message::COMMAND => Some(message::main()),
         message::PART_COMMAND => Some(message::part_main(args)),
         show::COMMAND => Some(show::main()),
         show::QUOTE_COMMAND => Some(show::quote_main(args)),
+        words::COMMAND => Some(words::main()),
         _ => None,
     }
 }
@@ -76,8 +85,8 @@ impl Module for Mail {
         "Mail"
     }
 
-    /// Mail has no search or notifications yet, so it waits for an admin to
-    /// turn it on.
+    /// Until mail can come from outside, it only goes between people on the
+    /// server, so it waits for an admin to turn it on.
     fn starts_on(&self) -> bool {
         false
     }
@@ -101,8 +110,14 @@ impl Module for Mail {
             let state = api::MailState::new(&services, store.clone(), addresses.clone());
             let api = api::routes(state);
             let queue = queue::Queue::new(store.clone(), &services, addresses);
+            let indexer = words::Indexer::new(store.clone(), &services);
             let reader = reader::Reader::new(store, &services);
-            let (stopped, delivering, reading) = (stopping.clone(), stopping.clone(), stopping);
+            let (stopped, delivering, indexing, reading) = (
+                stopping.clone(),
+                stopping.clone(),
+                stopping.clone(),
+                stopping,
+            );
             Ok(Started {
                 routes: Routes {
                     api: Some(api),
@@ -112,6 +127,7 @@ impl Module for Mail {
                     tokio::join!(
                         maildir.run(stopped),
                         queue.run(delivering),
+                        indexer.run(indexing),
                         reader.run(reading)
                     );
                 })),

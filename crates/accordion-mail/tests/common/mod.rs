@@ -245,7 +245,8 @@ impl Server {
         self.dir.path().join("storage/mail").join(username)
     }
 
-    /// Waits until Mail has nothing left to read or to show on disk.
+    /// Waits until Mail has nothing left to read, to index, or to show on
+    /// disk.
     pub async fn settle(&self) {
         for _ in 0..600 {
             let busy: bool = self
@@ -255,6 +256,7 @@ impl Server {
                     conn.query_row(
                         "SELECT EXISTS (SELECT 1 FROM mail_messages WHERE reader IS NULL)
                              OR EXISTS (SELECT 1 FROM mail_maildir_waiting)
+                             OR EXISTS (SELECT 1 FROM mail_words_waiting)
                              OR (SELECT count(*) FROM mail_mailboxes)
                                 <> (SELECT count(*) FROM mail_maildir_mailboxes)
                              OR EXISTS (SELECT 1 FROM mail_mailboxes b

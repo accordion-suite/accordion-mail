@@ -91,11 +91,15 @@ pub(crate) fn join(
 }
 
 /// Forgets a thread's IDs once its last message is gone.
-pub(crate) fn forget_if_empty(tx: &Transaction<'_>, thread: ThreadId) -> rusqlite::Result<()> {
+pub(crate) fn forget_if_empty(
+    tx: &Transaction<'_>,
+    owner: UserId,
+    thread: ThreadId,
+) -> rusqlite::Result<()> {
     tx.execute(
-        "DELETE FROM mail_thread_keys WHERE thread_id = ?1
-         AND NOT EXISTS (SELECT 1 FROM mail_messages WHERE thread_id = ?1)",
-        [thread.as_uuid()],
+        "DELETE FROM mail_thread_keys WHERE thread_id = ?2
+         AND NOT EXISTS (SELECT 1 FROM mail_messages WHERE owner_id = ?1 AND thread_id = ?2)",
+        (owner.as_uuid(), thread.as_uuid()),
     )?;
     Ok(())
 }
