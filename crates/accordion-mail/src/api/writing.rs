@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
 use super::{MailState, attachment, bad_request, file_name, name_of, read};
-use crate::addresses::Destination;
+use crate::addresses::{Destination, Directory};
 use crate::compose::{File, Letter, content_type, escaped, quoted};
 use crate::drafts::{Answers, Draft, DraftFile, How, MAX_FILES_SIZE, NewFile, Outgoing, Saved};
 use crate::message::{COMMAND, MAX_MESSAGE, Person, Read};
@@ -49,9 +49,14 @@ pub(super) fn routes() -> Router<MailState> {
 #[derive(Serialize)]
 struct PeopleView {
     people: Vec<PersonView>,
-    /// Every name after the @ that's this server's, such as one it had
-    /// before. The same people are at each.
+    /// Every name after the @ that's only this server's, such as one it
+    /// had before. An address there that nobody has goes nowhere.
     hosts: BTreeSet<String>,
+    /// Whether mail can go to people on other servers.
+    outside: bool,
+    /// People on other servers that the person has written to, the latest
+    /// first.
+    known: Vec<Person>,
 }
 
 #[derive(Serialize)]
@@ -60,31 +65,35 @@ struct PersonView {
     id: accordion_types::UserId,
     name: String,
     address: String,
+    /// Every address that reaches them, in lowercase.
+    all: BTreeSet<String>,
     /// Whether it's the signed-in person.
     me: bool,
 }
 
 /// `GET /people`: everyone on this server, by name, with the address mail
-/// reaches them at.
+/// reaches them at, and who the person writes to elsewhere.
 async fn people(
     State(state): State<MailState>,
     Authenticated(me): Authenticated,
 ) -> Result<Json<PeopleView>, ApiError> {
-    let people = state
-        .addresses
+    let directory = state.addresses.directory().await?;
+    let people = directory
         .people()
-        .await?
         .into_iter()
         .map(|one| PersonView {
             me: one.id == me.user.id,
             id: one.id,
             name: one.name,
             address: one.address,
+            all: one.all,
         })
         .collect();
     Ok(Json(PeopleView {
         people,
-        hosts: state.addresses.hosts().await?,
+        outside: directory.sends_outside(),
+        hosts: directory.only_here(),
+        known: state.store.known(me.user.id).await?,
     }))
 }
 
@@ -148,7 +157,7 @@ async fn new_draft(
     Authenticated(me): Authenticated,
     Json(draft): Json<Draft>,
 ) -> Result<(StatusCode, Json<DraftView>), ApiError> {
-    let from = state.addresses.of(&me.user).person();
+    let from = state.addresses.of(&me.user).await?.person();
     let forwards = match &draft.answers {
         // Also refuses a message that isn't theirs.
         Some(answers) => {
@@ -202,7 +211,7 @@ async fn save_draft(
     Path(id): Path<MessageId>,
     Json(save): Json<Save>,
 ) -> Result<Json<SavedView>, ApiError> {
-    let from = state.addresses.of(&me.user).person();
+    let from = state.addresses.of(&me.user).await?.person();
     let version = state
         .store
         .save_draft(me.user.id, from, id, save.version, save.draft)
@@ -457,9 +466,9 @@ async fn send(
         mut text,
         answers,
     } = saved.draft;
-    let destinations = state.destinations([&mut to, &mut cc, &mut bcc]).await?;
-
-    let host = state.addresses.remember().await?;
+    state.addresses.remember().await?;
+    let directory = state.addresses.directory().await?;
+    let going = destinations(&directory, [&mut to, &mut cc, &mut bcc])?;
     let mut files = Vec::new();
     for file in saved.files {
         let content_id = file.content_id(id);
@@ -496,9 +505,10 @@ async fn send(
     }
 
     let sent = MessageId::generate();
+    let from = directory.of(&me.user).person();
     let contents = Letter {
-        id: format!("{}@{host}", sent.as_uuid()),
-        from: state.addresses.of(&me.user).person(),
+        id: format!("{}@{}", sent.as_uuid(), directory.main()),
+        from: from.clone(),
         to,
         cc,
         bcc,
@@ -516,18 +526,21 @@ async fn send(
     }
     // Read once, for everyone who gets it.
     let read = state.read_now(&contents).await;
-    let to_self = destinations.iter().any(|(one, _)| *one == owner);
+    let to_self = going.here.iter().any(|(one, _)| *one == owner);
     let outgoing = Outgoing {
         draft: id,
         version: send.version,
         id: sent,
         contents,
         read,
-        to: destinations
+        to: going
+            .here
             .into_iter()
             .filter(|(one, _)| *one != owner)
             .collect(),
         to_self,
+        from: from.address,
+        outside: going.outside,
     };
     let conversation = state.store.send(owner, outgoing).await?;
     Ok(Json(SentView {
@@ -536,51 +549,68 @@ async fn send(
     }))
 }
 
-impl MailState {
-    /// Who a message goes to, each once, however often they're named. Gives
-    /// people on this server their names where the message has none.
-    async fn destinations(
-        &self,
-        lists: [&mut Vec<Person>; 3],
-    ) -> Result<Vec<(accordion_types::UserId, Person)>, ApiError> {
-        let people: Vec<&mut Person> = lists.into_iter().flatten().collect();
-        if people.is_empty() {
-            return Err(bad_request("Add someone to send this to."));
-        }
-        let addresses: Vec<&str> = people.iter().map(|one| one.address.as_str()).collect();
-        let found = self.addresses.find(&addresses).await?;
-        let refuse = |message: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message);
-        let mut going: Vec<(accordion_types::UserId, Person)> = Vec::new();
-        for (person, destination) in people.into_iter().zip(found) {
-            let address = &person.address;
-            match destination {
-                Destination::Local(local) => {
-                    if person.name.is_none() {
-                        person.name = Some(local.name);
-                    }
-                    if !going.iter().any(|(id, _)| *id == local.id) {
-                        going.push((local.id, person.clone()));
-                    }
+/// Who a message goes to, each once, however often they're named.
+#[derive(Default)]
+struct Going {
+    /// People on this server.
+    here: Vec<(accordion_types::UserId, Person)>,
+    /// People on others, each with their domain as DNS has it.
+    outside: Vec<(Person, String)>,
+}
+
+/// Works out where a message goes. Gives people on this server their names
+/// where the message has none.
+fn destinations(directory: &Directory, lists: [&mut Vec<Person>; 3]) -> Result<Going, ApiError> {
+    let refuse = |message: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message);
+    let mut going = Going::default();
+    let mut outside = BTreeSet::new();
+    for person in lists.into_iter().flatten() {
+        let address = &person.address;
+        match directory.find(address) {
+            Destination::Local(local) => {
+                if person.name.is_none() {
+                    person.name = Some(local.name);
                 }
-                Destination::Nobody => {
-                    return Err(refuse(format!(
-                        "Nobody here has the address {address}. Check the spelling."
-                    )));
-                }
-                Destination::Elsewhere => {
-                    return Err(refuse(format!(
-                        "{address} isn't on this server. For now, mail goes only to people who \
-                         have an account here."
-                    )));
-                }
-                Destination::Invalid => {
-                    return Err(refuse(format!("\"{address}\" isn't an email address.")));
+                if !going.here.iter().any(|(id, _)| *id == local.id) {
+                    going.here.push((local.id, person.clone()));
                 }
             }
+            // Mail there goes by the older rules, which have no way to
+            // write it. Nearly no address is like that.
+            Destination::Outside(_) if !address.rsplit('@').nth(1).unwrap_or("").is_ascii() => {
+                return Err(refuse(format!(
+                    "Mail can't go to {address} yet, because it has letters that older mail \
+                     servers don't know."
+                )));
+            }
+            Destination::Outside(domain) => {
+                if outside.insert(address.to_lowercase()) {
+                    going.outside.push((person.clone(), domain));
+                }
+            }
+            Destination::Nobody => {
+                return Err(refuse(format!(
+                    "Nobody here has the address {address}. Check the spelling."
+                )));
+            }
+            Destination::Elsewhere => {
+                return Err(refuse(format!(
+                    "{address} isn't on this server. To write to anyone, an admin adds a domain \
+                     in Settings, under Mail."
+                )));
+            }
+            Destination::Invalid => {
+                return Err(refuse(format!("\"{address}\" isn't an email address.")));
+            }
         }
-        Ok(going)
     }
+    if going.here.is_empty() && going.outside.is_empty() {
+        return Err(bad_request("Add someone to send this to."));
+    }
+    Ok(going)
+}
 
+impl MailState {
     /// Reads a message that's about to be sent. If that fails, it's read
     /// later like any other.
     async fn read_now(&self, contents: &[u8]) -> Option<Read> {

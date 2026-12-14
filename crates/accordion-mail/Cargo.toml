@@ -17,23 +17,37 @@ accordion-module = { git = "https://github.com/accordion-suite/accordion-core", 
 accordion-sandbox = { git = "https://github.com/accordion-suite/accordion-core", version = "0.1.0" }
 accordion-types = { git = "https://github.com/accordion-suite/accordion-core", version = "0.1.0" }
 axum = { version = "0.8.9", features = ["ws"] }
+base64ct = { version = "1.8.3", features = ["alloc"] }
 # The tree scraper parses HTML into.
 ego-tree = "0.11.1"
+getrandom = { version = "0.4.3", features = ["sys_rng"] }
+# Names in other scripts, as DNS has them.
+idna = "1.1.0"
+# Signs messages (DKIM). Without its default, it doesn't bring aws-lc-rs. It
+# has to have a DNS client, the one the gateway uses, and looks nothing up.
+mail-auth = { version = "0.17.2", default-features = false, features = ["dns-hickory", "rust-crypto"] }
 # Writes messages. Without its default, it doesn't look up this computer's
 # name, which has no place in anyone's mail.
 mail-builder = { version = "2.0.1", default-features = false }
 # Every character set mail comes in, such as Japanese and Chinese ones.
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
+ring = "0.17.14"
+# Makes the keys messages are signed with, which ring can't. ring signs.
+rsa = { version = "0.10.0", default-features = false, features = ["encoding", "getrandom"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 # Reads a message's HTML as browsers do.
 scraper = { version = "0.29.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.1"
 thiserror = "2.0.21"
-tokio = { version = "1.53.3", features = ["io-util", "macros", "sync", "time"] }
+tokio = { version = "1.53.3", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 tracing = "0.1.44"
 
 [dev-dependencies]
+# Certificates for the stand-in mail servers.
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 http-body-util = "0.1.5"
 tempfile = "3.27.0"
 tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread"] }

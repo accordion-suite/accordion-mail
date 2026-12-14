@@ -3,7 +3,10 @@
 
 #![allow(dead_code)]
 
+pub mod world;
+
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use accordion_core::coedit::{CoEditing, Timing};
@@ -18,7 +21,8 @@ use accordion_core::texts::{self, Texts};
 use accordion_core::thumbnails::{Thumbnails, Tools};
 use accordion_core::transcripts::Transcripts;
 use accordion_mail::{Mail, Message, New, Reading, Store};
-use accordion_module::{Module, Services, Stopping};
+use accordion_module::internet::Offline;
+use accordion_module::{Internet, Module, Services, Stopping};
 use accordion_types::{MessageId, Role, UserId};
 use axum::Router;
 use axum::body::Body;
@@ -44,7 +48,17 @@ pub async fn start() -> Server {
     start_with(env!("CARGO_BIN_EXE_accordion-mail-sandbox")).await
 }
 
+/// A server in a [`world::World`] with other mail servers.
+pub async fn start_in(world: &Arc<world::World>) -> Server {
+    let sandbox = env!("CARGO_BIN_EXE_accordion-mail-sandbox");
+    start_on(sandbox, world.clone()).await
+}
+
 pub async fn start_with(sandbox: &str) -> Server {
+    start_on(sandbox, Arc::new(Offline)).await
+}
+
+async fn start_on(sandbox: &str, internet: Arc<dyn Internet>) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&dir.path().join("accordion.db")).unwrap();
     let identity = Identity::new(db.clone()).await.unwrap();
@@ -99,6 +113,7 @@ pub async fn start_with(sandbox: &str) -> Server {
         live: Live::new(db.clone(), &identity),
         link_origin: watch::channel(None).1,
         server_address: watch::channel(Some("home.example.com".to_owned())).1,
+        internet,
         takeout,
         packs: Packs::canned(db, dir.path()).await.unwrap(),
     };
@@ -231,6 +246,13 @@ impl Server {
         let value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         (status, value)
+    }
+
+    /// Who mail can go to, as `bearer` sees it.
+    pub async fn read_people(&self, bearer: &str) -> Value {
+        let (status, people) = self.api(bearer, "GET", "/people", None).await;
+        assert_eq!(status, StatusCode::OK, "{people}");
+        people
     }
 
     pub async fn deliver(&self, owner: UserId, message: &str) -> MessageId {

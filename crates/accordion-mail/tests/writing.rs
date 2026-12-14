@@ -510,7 +510,7 @@ async fn mail_to_someone_whose_storage_is_full_waits_for_room() {
     }
     let opened = open(&server, &alex, "sent", &sent["conversation"]).await;
     assert_eq!(waiting(&opened)[0]["name"], "sam");
-    assert_eq!(waiting(&opened)[0]["full"], true);
+    assert_eq!(waiting(&opened)[0]["why"], "full");
 
     // It's still waiting after a restart, and arrives once there's room.
     server.stop_mail().await;

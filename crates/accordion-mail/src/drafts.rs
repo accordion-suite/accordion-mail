@@ -95,6 +95,9 @@ const MAX_FILES: i64 = 100;
 /// The most people one message goes to.
 pub(crate) const MAX_PEOPLE: usize = 200;
 
+/// The most people outside that are suggested from.
+const MAX_KNOWN: i64 = 1000;
+
 /// The longest text of a message, as a page.
 const MAX_HTML: usize = 4 * 1024 * 1024;
 
@@ -186,6 +189,11 @@ pub(crate) struct Outgoing {
     pub to: Vec<(UserId, Person)>,
     /// Whether the sender is among them.
     pub to_self: bool,
+    /// The address it's from.
+    pub from: String,
+    /// Everyone on other servers it goes to, each with their domain as DNS
+    /// has it.
+    pub outside: Vec<(Person, String)>,
 }
 
 impl Draft {
@@ -559,6 +567,8 @@ impl Store {
             read,
             to,
             to_self,
+            from,
+            outside,
         } = out;
         let thread = self
             .storage
@@ -625,6 +635,39 @@ impl Store {
                             ),
                         )?;
                     }
+                    for (person, domain) in &outside {
+                        tx.execute(
+                            concat!(
+                                "INSERT INTO mail_outside
+                                     (id, message_id, sender, name, address, domain, queued_at,
+                                      next_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ",
+                                sql_now!(),
+                                ", ",
+                                sql_now!(),
+                                ")"
+                            ),
+                            (
+                                MessageId::generate().as_uuid(),
+                                id.as_uuid(),
+                                &from,
+                                &person.name,
+                                &person.address,
+                                domain,
+                            ),
+                        )?;
+                        tx.execute(
+                            concat!(
+                                "INSERT INTO mail_known (owner_id, address, name, last_at)
+                                 VALUES (?1, ?2, ?3, ",
+                                sql_now!(),
+                                ") ON CONFLICT (owner_id, address) DO UPDATE
+                                 SET name = coalesce(excluded.name, name),
+                                     last_at = excluded.last_at"
+                            ),
+                            (owner.as_uuid(), person.address.to_lowercase(), &person.name),
+                        )?;
+                    }
                     touch(tx, owner, draft, modseq)?;
                     erase(tx, draft)?;
                     Ok(thread_of(tx, owner, id)?.expect("it was just kept"))
@@ -632,9 +675,31 @@ impl Store {
             )
             .await?;
         self.outgoing.notify_one();
+        self.leaving.notify_one();
         self.unread.notify_one();
         self.tell(owner);
         Ok(thread)
+    }
+
+    /// People on other servers that `owner` has written to, the latest
+    /// first.
+    pub(crate) async fn known(&self, owner: UserId) -> Result<Vec<Person>, Error> {
+        self.db
+            .read(move |conn| {
+                conn.prepare_cached(
+                    "SELECT name, address FROM mail_known WHERE owner_id = ?1
+                     ORDER BY last_at DESC LIMIT ?2",
+                )?
+                .query_map((owner.as_uuid(), MAX_KNOWN), |row| {
+                    Ok(Person {
+                        name: row.get(0)?,
+                        address: row.get(1)?,
+                    })
+                })?
+                .collect::<Result<_, _>>()
+                .map_err(Error::from)
+            })
+            .await
     }
 }
 

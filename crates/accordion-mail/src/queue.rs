@@ -1,4 +1,5 @@
-//! Delivering sent messages to the people they're for.
+//! Delivering sent messages to the people on this server they're for.
+//! [`crate::outside`] takes the rest.
 //!
 //! Each person a message goes to has a row in `mail_deliveries` from the
 //! moment it's sent. Giving it to them and taking the row away happen in
@@ -11,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use accordion_core::db::rusqlite::{OptionalExtension, Transaction};
+use accordion_core::db::rusqlite::{self, OptionalExtension, Row, Transaction};
 use accordion_core::identity::Identity;
 use accordion_core::storage::{self, ContentHash};
 use accordion_module::{Services, Stopping};
@@ -26,7 +27,7 @@ use crate::message::{Person, Read};
 use crate::store::{
     BATCH, Error, Insert, Reading, Role, Store, arrange, ensure_account, hash_from, insert, role_id,
 };
-use crate::threads;
+use crate::{outside, threads};
 
 /// How long a message is tried for, in days.
 pub(crate) const KEPT_FOR: u32 = 3;
@@ -82,10 +83,22 @@ impl Why {
 pub struct Undelivered {
     pub message: MessageId,
     pub to: Person,
-    /// Whether their storage is full, rather than something else.
-    pub full: bool,
+    pub waits: Waits,
     /// When Accordion stops trying.
     pub until: String,
+}
+
+/// Why someone's copy of a message waits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Waits {
+    /// Their storage here is full.
+    Full,
+    /// This server has a problem.
+    Problem,
+    /// Their mail server can't be reached.
+    Unreachable,
+    /// What their mail server said.
+    Said(String),
 }
 
 impl Queue {
@@ -251,21 +264,6 @@ impl Queue {
     /// Tells the sender that a message didn't reach someone, and takes it
     /// out of the queue.
     async fn give_up(&self, delivery: &Delivery, why: Why) -> Result<(), Error> {
-        let sent = self
-            .store
-            .message(delivery.sender, delivery.message)
-            .await?;
-        let Some(sender) = self.identity.user(delivery.sender).await.ok().flatten() else {
-            return Err(Error::NotFound);
-        };
-        let read = match sent.reading {
-            Reading::Done(read) => *read,
-            Reading::Waiting | Reading::Failed => Read::default(),
-        };
-        let to = match &delivery.to.name {
-            Some(name) => format!("{name} ({})", delivery.to.address),
-            None => delivery.to.address.clone(),
-        };
         let reason = match why {
             Why::Full => format!(
                 "Their storage was full for {KEPT_FOR} days. Ask them to make room, then send \
@@ -277,28 +275,17 @@ impl Queue {
                  then send it again."
             ),
         };
-        let contents = Letter {
-            id: format!("{}@{}", delivery.id.as_uuid(), self.addresses.host()),
-            from: Person {
-                name: Some("Accordion Mail".to_owned()),
-                address: format!("mailer-daemon@{}", self.addresses.host()),
-            },
-            to: vec![self.addresses.of(&sender).person()],
-            subject: match read.subject.is_empty() {
-                true => "Your message wasn't delivered".to_owned(),
-                false => format!("Re: {}", read.thread_subject),
-            },
-            answers: read.message_id.into_iter().collect(),
-            text: format!("Your message to {to} wasn't delivered.\n\n{reason}\n"),
-            automatic: true,
-            ..Letter::default()
-        }
-        .write();
-        self.put(delivery.id, delivery.sender, contents, None).await
+        let failed = Undeliverable {
+            id: delivery.id,
+            message: delivery.message,
+            sender: delivery.sender,
+            to: &delivery.to,
+            reason,
+        };
+        let (identity, addresses) = (&self.identity, &self.addresses);
+        failed.tell(&self.store, identity, addresses, finish).await
     }
 
-    /// Keeps a message in `owner`'s Inbox, in place of the delivery `id`.
-    /// Refused as not found if that's gone.
     async fn put(
         &self,
         id: MessageId,
@@ -306,36 +293,7 @@ impl Queue {
         contents: Vec<u8>,
         read: Option<Read>,
     ) -> Result<(), Error> {
-        self.store
-            .storage
-            .store_for(
-                owner,
-                OWNER,
-                // The message takes the delivery's ID, so it's never there
-                // twice.
-                &id.to_string(),
-                &contents[..],
-                move |tx, blob| {
-                    finish(tx, id)?;
-                    ensure_account(tx, owner)?;
-                    let insertion = Insert {
-                        id,
-                        thread: ThreadId::generate(),
-                        blob,
-                        received: None,
-                    };
-                    let modseq = insert(tx, owner, insertion)?;
-                    let inbox = BTreeSet::from([role_id(tx, owner, Role::Inbox)?]);
-                    arrange(tx, owner, id, &inbox, &BTreeSet::new())?;
-                    ring(tx, id)?;
-                    if let Some(read) = &read {
-                        keep_details(tx, id, read)?;
-                        threads::join(tx, owner, id, read, modseq)?;
-                    }
-                    Ok(())
-                },
-            )
-            .await
+        put(&self.store, id, owner, contents, read, finish).await
     }
 
     /// Leaves a delivery for later.
@@ -361,6 +319,116 @@ impl Queue {
     }
 }
 
+/// A message that didn't reach someone, for good.
+pub(crate) struct Undeliverable<'a> {
+    /// The delivery, whose ID the message about it takes.
+    pub id: MessageId,
+    pub message: MessageId,
+    pub sender: UserId,
+    pub to: &'a Person,
+    /// Why, in a sentence or two, with what the sender can do.
+    pub reason: String,
+}
+
+impl Undeliverable<'_> {
+    /// Puts a message that says so in the sender's Inbox, in the
+    /// transaction where `finish` takes the delivery away.
+    pub(crate) async fn tell(
+        self,
+        store: &Store,
+        identity: &Identity,
+        addresses: &Addresses,
+        finish: Finish,
+    ) -> Result<(), Error> {
+        let sent = store.message(self.sender, self.message).await?;
+        let Some(sender) = identity.user(self.sender).await.ok().flatten() else {
+            return Err(Error::NotFound);
+        };
+        let read = match sent.reading {
+            Reading::Done(read) => *read,
+            Reading::Waiting | Reading::Failed => Read::default(),
+        };
+        let to = match &self.to.name {
+            Some(name) => format!("{name} ({})", self.to.address),
+            None => self.to.address.clone(),
+        };
+        let host = addresses.host();
+        let contents = Letter {
+            id: format!("{}@{host}", self.id.as_uuid()),
+            from: Person {
+                name: Some("Accordion Mail".to_owned()),
+                address: format!("mailer-daemon@{host}"),
+            },
+            to: vec![Person {
+                name: Some(sender.display_name),
+                // Where they wrote from, so it goes with their message.
+                address: read.from.first().map_or_else(
+                    || format!("{}@{host}", sender.username),
+                    |from| from.address.clone(),
+                ),
+            }],
+            subject: match read.subject.is_empty() {
+                true => "Your message wasn't delivered".to_owned(),
+                false => format!("Re: {}", read.thread_subject),
+            },
+            answers: read.message_id.into_iter().collect(),
+            text: format!(
+                "Your message to {to} wasn't delivered.\n\n{}\n",
+                self.reason
+            ),
+            automatic: true,
+            ..Letter::default()
+        }
+        .write();
+        put(store, self.id, self.sender, contents, None, finish).await
+    }
+}
+
+/// Takes a delivery out of its queue.
+pub(crate) type Finish = fn(&Transaction<'_>, MessageId) -> Result<(), Error>;
+
+/// Keeps a message in `owner`'s Inbox, in place of the delivery `id`.
+/// Refused as not found if that's gone.
+async fn put(
+    store: &Store,
+    id: MessageId,
+    owner: UserId,
+    contents: Vec<u8>,
+    read: Option<Read>,
+    finish: Finish,
+) -> Result<(), Error> {
+    store
+        .storage
+        .store_for(
+            owner,
+            OWNER,
+            // The message takes the delivery's ID, so it's never there
+            // twice.
+            &id.to_string(),
+            &contents[..],
+            move |tx, blob| {
+                finish(tx, id)?;
+                ensure_account(tx, owner)?;
+                let insertion = Insert {
+                    id,
+                    thread: ThreadId::generate(),
+                    blob,
+                    received: None,
+                };
+                let modseq = insert(tx, owner, insertion)?;
+                let inbox = BTreeSet::from([role_id(tx, owner, Role::Inbox)?]);
+                arrange(tx, owner, id, &inbox, &BTreeSet::new())?;
+                ring(tx, id)?;
+                if let Some(read) = &read {
+                    keep_details(tx, id, read)?;
+                    threads::join(tx, owner, id, read, modseq)?;
+                }
+                Ok(())
+            },
+        )
+        .await
+}
+
 /// Takes a delivery out of the queue.
 fn finish(tx: &Transaction<'_>, id: MessageId) -> Result<(), Error> {
     tx.query_row(
@@ -382,34 +450,50 @@ impl Store {
     ) -> Result<Vec<Undelivered>, Error> {
         self.db
             .read(move |conn| {
-                conn.prepare_cached(
-                    "SELECT d.message_id, d.name, d.address, d.why = 'full',
-                            strftime('%Y-%m-%dT%H:%M:%fZ', d.queued_at, ?3)
-                     FROM mail_messages m JOIN mail_deliveries d ON d.message_id = m.id
-                     WHERE m.owner_id = ?1 AND m.thread_id = ?2 AND d.tries > 0
-                     ORDER BY d.address",
-                )?
-                .query_map(
-                    (
-                        owner.as_uuid(),
-                        thread.as_uuid(),
-                        format!("+{KEPT_FOR} days"),
-                    ),
-                    |row| {
-                        Ok(Undelivered {
-                            message: MessageId::from_uuid(row.get(0)?),
-                            to: Person {
-                                name: row.get(1)?,
-                                address: row.get(2)?,
-                            },
-                            full: row.get(3)?,
-                            until: row.get(4)?,
-                        })
-                    },
-                )?
-                .collect::<Result<_, _>>()
-                .map_err(Error::from)
+                let days = |days: u32| format!("+{days} days");
+                let mut found: Vec<Undelivered> = conn
+                    .prepare_cached(
+                        "SELECT d.message_id, d.name, d.address,
+                                strftime('%Y-%m-%dT%H:%M:%fZ', d.queued_at, ?3), d.why = 'full'
+                         FROM mail_messages m JOIN mail_deliveries d ON d.message_id = m.id
+                         WHERE m.owner_id = ?1 AND m.thread_id = ?2 AND d.tries > 0",
+                    )?
+                    .query_map((owner.as_uuid(), thread.as_uuid(), days(KEPT_FOR)), |row| {
+                        let full = row.get(4)?;
+                        undelivered(row, if full { Waits::Full } else { Waits::Problem })
+                    })?
+                    .collect::<Result<_, _>>()?;
+                let outside = conn
+                    .prepare_cached(
+                        "SELECT o.message_id, o.name, o.address,
+                                strftime('%Y-%m-%dT%H:%M:%fZ', o.queued_at, ?3), o.why
+                         FROM mail_messages m JOIN mail_outside o ON o.message_id = m.id
+                         WHERE m.owner_id = ?1 AND m.thread_id = ?2 AND o.tries > 0",
+                    )?
+                    .query_map(
+                        (owner.as_uuid(), thread.as_uuid(), days(outside::KEPT_FOR)),
+                        |row| {
+                            let why: Option<String> = row.get(4)?;
+                            undelivered(row, outside::waits(why.as_deref()))
+                        },
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                found.extend(outside);
+                found.sort_by(|a, b| a.to.address.cmp(&b.to.address));
+                Ok(found)
             })
             .await
     }
+}
+
+fn undelivered(row: &Row<'_>, waits: Waits) -> rusqlite::Result<Undelivered> {
+    Ok(Undelivered {
+        message: MessageId::from_uuid(row.get(0)?),
+        to: Person {
+            name: row.get(1)?,
+            address: row.get(2)?,
+        },
+        until: row.get(3)?,
+        waits,
+    })
 }

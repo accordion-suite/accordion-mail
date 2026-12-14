@@ -6,17 +6,19 @@
 //! Spam), or a label's ID.
 
 mod bell;
+mod domains;
 mod writing;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use accordion_core::events::Events;
 use accordion_core::identity::Identity;
 use accordion_core::storage::{self, Storage};
 use accordion_core::texts::Words;
 use accordion_core::thumbnails::Thumbnails;
 use accordion_module::auth::actor;
-use accordion_module::{ApiError, Authenticated};
+use accordion_module::{ApiError, Authenticated, Internet};
 use accordion_types::{MailboxId, MessageId, ThreadId, UserId};
 use axum::extract::{FromRef, Path, Query, State};
 use axum::http::header::{
@@ -33,7 +35,7 @@ use tokio::sync::Semaphore;
 use crate::addresses::Addresses;
 use crate::conversations::{Change, Chosen, Conversation, MAX_CHANGED, Place, View, Was};
 use crate::message::{Attachment, PART_COMMAND, Person, Read};
-use crate::queue::Undelivered;
+use crate::queue::{Undelivered, Waits};
 use crate::search::{Found, Wanted, Who};
 use crate::show::{self, Shown, picture_type};
 use crate::store::{Error, Flag, Message, Reading, Role, Store};
@@ -55,6 +57,8 @@ pub(crate) struct MailState {
     pub thumbnails: Thumbnails,
     pub store: Store,
     pub addresses: Addresses,
+    pub events: Events,
+    pub internet: Arc<dyn Internet>,
     pub reads: Arc<Semaphore>,
 }
 
@@ -70,6 +74,8 @@ impl MailState {
             thumbnails: services.thumbnails.clone(),
             store,
             addresses,
+            events: services.events.clone(),
+            internet: services.internet.clone(),
             reads: Arc::new(Semaphore::new(READS)),
         }
     }
@@ -98,18 +104,26 @@ pub(crate) fn routes(state: MailState) -> Router {
         .route("/messages/{id}/parts/{part}/save", post(save_part))
         .merge(writing::routes())
         .merge(bell::routes())
+        .merge(domains::routes())
         .with_state(state)
 }
 
 impl From<Error> for ApiError {
     fn from(err: Error) -> Self {
         let status = match err {
-            Error::NotFound | Error::NoMailbox | Error::NoDraft => StatusCode::NOT_FOUND,
-            Error::LabelName | Error::TooManyPeople => StatusCode::BAD_REQUEST,
+            Error::NotFound | Error::NoMailbox | Error::NoDraft | Error::NoDomain => {
+                StatusCode::NOT_FOUND
+            }
+            Error::LabelName
+            | Error::TooManyPeople
+            | Error::AddressName
+            | Error::AddressReserved(_) => StatusCode::BAD_REQUEST,
             Error::LabelTaken
             | Error::TooManyLabels
             | Error::NotALabel
             | Error::NotInTrash
+            | Error::DomainTaken
+            | Error::AddressTaken(_)
             | Error::DraftInTrash => StatusCode::CONFLICT,
             Error::DraftChanged => StatusCode::PRECONDITION_FAILED,
             Error::TooLarge | Error::FilesTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -306,18 +320,18 @@ struct ListQuery {
 
 impl ListQuery {
     async fn wanted(&self, addresses: &Addresses) -> Result<Wanted, ApiError> {
-        let hosts = addresses.hosts().await?;
+        let directory = addresses.directory().await?;
         let who = |typed: &str| {
             let typed = typed.trim();
             let words = Words::parse(typed);
             match typed.to_lowercase().rsplit_once('@') {
-                // Someone on this server is the same person at every name
-                // it has had.
-                Some((name, host)) if hosts.contains(host) => Some(Who::At(
-                    hosts.iter().map(|host| format!("{name}@{host}")).collect(),
-                )),
                 Some((name, host)) if !name.is_empty() && !host.is_empty() => {
-                    Some(Who::At(vec![typed.to_lowercase()]))
+                    // Someone on this server is the same person at every
+                    // address they've had.
+                    let all = directory.same_person(typed).unwrap_or_default();
+                    Some(Who::At(
+                        all.into_iter().chain([typed.to_lowercase()]).collect(),
+                    ))
                 }
                 _ if words.is_empty() => None,
                 _ => Some(Who::Named(words)),
@@ -615,10 +629,30 @@ struct MessageView {
 struct UndeliveredView {
     #[serde(flatten)]
     to: Person,
-    /// Whether their storage is full, rather than something else.
-    full: bool,
+    /// Why: "full" when their storage here is, "unreachable" when their
+    /// mail server is, "said" with what it answered, or "problem".
+    why: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    said: Option<String>,
     /// When Accordion stops trying.
     until: String,
+}
+
+impl From<&Undelivered> for UndeliveredView {
+    fn from(one: &Undelivered) -> Self {
+        let (why, said) = match &one.waits {
+            Waits::Full => ("full", None),
+            Waits::Problem => ("problem", None),
+            Waits::Unreachable => ("unreachable", None),
+            Waits::Said(said) => ("said", Some(said.clone())),
+        };
+        Self {
+            to: one.to.clone(),
+            why,
+            said,
+            until: one.until.clone(),
+        }
+    }
 }
 
 impl MessageView {
@@ -654,11 +688,7 @@ impl MessageView {
             undelivered: undelivered
                 .iter()
                 .filter(|one| one.message == message.id)
-                .map(|one| UndeliveredView {
-                    to: one.to.clone(),
-                    full: one.full,
-                    until: one.until.clone(),
-                })
+                .map(UndeliveredView::from)
                 .collect(),
             version: show::VERSION,
         }

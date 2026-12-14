@@ -21,6 +21,12 @@ ignore = [
     # through core's co-editing service, and yrs 0.28.1 is the newest release
     # (November 2026). Drop this when yrs moves off it.
     "RUSTSEC-2026-0215",
+    # rsa before 0.10 takes time that depends on the private key, which
+    # someone who watches many signatures could use. Only mail-auth still
+    # uses it, to check others' signatures, which needs no private key. Mail
+    # makes its keys with 0.10, and ring signs. Drop this when mail-auth
+    # moves to 0.10.
+    "RUSTSEC-2023-0071",
 ]
 
 [licenses]

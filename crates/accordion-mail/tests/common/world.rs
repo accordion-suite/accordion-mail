@@ -1,0 +1,401 @@
+//! A stand-in for the internet: DNS, and mail servers that listen on this
+//! computer.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use accordion_module::internet::{LookupError, MailServer, Published, RecordsError};
+use accordion_module::{BoxFuture, Internet};
+use rustls::ServerConfig;
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
+
+/// Where this server says it is.
+pub const HERE: &str = "198.51.100.20";
+
+#[derive(Default)]
+pub struct World {
+    inside: Mutex<Inside>,
+    published: watch::Sender<Published>,
+}
+
+#[derive(Default)]
+struct Inside {
+    /// The domains the DNS host lets Accordion change.
+    managed: Vec<String>,
+    /// TXT records, by name.
+    texts: BTreeMap<String, Vec<String>>,
+    /// Whether other servers still see the records from before.
+    behind: Option<BTreeMap<String, Vec<String>>>,
+    mail_servers: HashMap<String, Vec<MailServer>>,
+    addresses: HashMap<String, Vec<IpAddr>>,
+    names: HashMap<IpAddr, String>,
+    /// The port on this computer that stands for an address.
+    ports: HashMap<IpAddr, u16>,
+    /// Names whose lookups fail for now.
+    failing: Vec<String>,
+    connections: Vec<IpAddr>,
+}
+
+impl World {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn change<T>(&self, change: impl FnOnce(&mut Inside) -> T) -> T {
+        change(&mut self.inside.lock().unwrap())
+    }
+
+    /// Lets Accordion change `domain`'s records.
+    pub fn manage(&self, domain: &str) {
+        self.change(|it| it.managed.push(domain.to_owned()));
+    }
+
+    pub fn set_texts(&self, name: &str, texts: &[&str]) {
+        let texts = texts.iter().map(|&text| text.to_owned()).collect();
+        self.change(|it| it.texts.insert(name.to_owned(), texts));
+    }
+
+    pub fn texts_at(&self, name: &str) -> Vec<String> {
+        self.change(|it| it.texts.get(name).cloned().unwrap_or_default())
+    }
+
+    /// Has other servers go on seeing the records as they are now, until
+    /// [`Self::catch_up`].
+    pub fn fall_behind(&self) {
+        self.change(|it| it.behind = Some(it.texts.clone()));
+    }
+
+    pub fn catch_up(&self) {
+        self.change(|it| it.behind = None);
+    }
+
+    pub fn fail(&self, name: &str, failing: bool) {
+        self.change(|it| {
+            it.failing.retain(|one| one != name);
+            if failing {
+                it.failing.push(name.to_owned());
+            }
+        });
+    }
+
+    pub fn set_addresses(&self, host: &str, addresses: &[&str]) {
+        let addresses = addresses.iter().map(|ip| ip.parse().unwrap()).collect();
+        self.change(|it| it.addresses.insert(host.to_owned(), addresses));
+    }
+
+    pub fn set_name(&self, address: &str, name: &str) {
+        self.change(|it| it.names.insert(address.parse().unwrap(), name.to_owned()));
+    }
+
+    /// Says which servers take `domain`'s mail.
+    pub fn mail_goes(&self, domain: &str, servers: &[(u16, &str)]) {
+        let servers = servers
+            .iter()
+            .map(|&(preference, host)| MailServer {
+                preference,
+                host: host.to_owned(),
+            })
+            .collect();
+        self.change(|it| it.mail_servers.insert(domain.to_owned(), servers));
+    }
+
+    /// Starts a mail server at `host`, which is at `address`.
+    pub async fn serve(&self, host: &str, address: &str, post: Post) -> Arc<Post> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        self.set_addresses(host, &[address]);
+        self.change(|it| it.ports.insert(address.parse().unwrap(), port));
+        let post = Arc::new(post);
+        let serving = post.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let post = serving.clone();
+                tokio::spawn(async move {
+                    let _ = post.answer(stream).await;
+                });
+            }
+        });
+        post
+    }
+
+    /// Every address connected to, in order.
+    pub fn connections(&self) -> Vec<IpAddr> {
+        self.change(|it| it.connections.clone())
+    }
+
+    fn look<T: Send + 'static>(
+        &self,
+        name: &str,
+        find: impl FnOnce(&Inside) -> Option<T>,
+    ) -> BoxFuture<Result<T, LookupError>> {
+        let found = self.change(|it| {
+            if it.failing.iter().any(|one| one == name) {
+                return Err(LookupError::Failed("timed out".into()));
+            }
+            find(it).ok_or(LookupError::NoRecord)
+        });
+        Box::pin(async move { found })
+    }
+}
+
+impl Internet for World {
+    fn dns_host(&self) -> Option<&'static str> {
+        Some("Cloudflare")
+    }
+
+    fn records(&self, name: &str) -> BoxFuture<Result<Vec<String>, RecordsError>> {
+        let found = self.change(|it| {
+            let managed = it
+                .managed
+                .iter()
+                .any(|domain| name == domain || name.ends_with(&format!(".{domain}")));
+            match managed {
+                true => Ok(it.texts.get(name).cloned().unwrap_or_default()),
+                false => Err(RecordsError::NotManaged),
+            }
+        });
+        Box::pin(async move { found })
+    }
+
+    fn set_records(&self, name: &str, values: Vec<String>) -> BoxFuture<Result<(), RecordsError>> {
+        self.change(|it| match values.is_empty() {
+            true => it.texts.remove(name),
+            false => it.texts.insert(name.to_owned(), values),
+        });
+        Box::pin(async { Ok(()) })
+    }
+
+    fn publish(&self, label: Option<&'static str>) {
+        self.published.send_replace(Published {
+            name: label.map(|label| format!("{label}.home.example.com")),
+            address: label.map(|_| HERE.parse().unwrap()),
+            problem: None,
+        });
+    }
+
+    fn published(&self) -> watch::Receiver<Published> {
+        self.published.subscribe()
+    }
+
+    fn texts(&self, name: &str) -> BoxFuture<Result<Vec<String>, LookupError>> {
+        self.look(name, |it| {
+            it.behind.as_ref().unwrap_or(&it.texts).get(name).cloned()
+        })
+    }
+
+    fn mail_servers(&self, domain: &str) -> BoxFuture<Result<Vec<MailServer>, LookupError>> {
+        self.look(domain, |it| it.mail_servers.get(domain).cloned())
+    }
+
+    fn addresses(&self, host: &str) -> BoxFuture<Result<Vec<IpAddr>, LookupError>> {
+        self.look(host, |it| it.addresses.get(host).cloned())
+    }
+
+    fn names(&self, address: IpAddr) -> BoxFuture<Result<Vec<String>, LookupError>> {
+        self.look("", |it| {
+            it.names.get(&address).map(|name| vec![name.clone()])
+        })
+    }
+
+    fn connect(&self, to: SocketAddr) -> BoxFuture<io::Result<TcpStream>> {
+        assert_eq!(to.port(), 25);
+        let port = self.change(|it| {
+            it.connections.push(to.ip());
+            it.ports.get(&to.ip()).copied()
+        });
+        Box::pin(async move {
+            match port {
+                Some(port) => TcpStream::connect(("127.0.0.1", port)).await,
+                None => Err(io::ErrorKind::ConnectionRefused.into()),
+            }
+        })
+    }
+}
+
+/// How a mail server's encryption is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tls {
+    Works,
+    /// Offered, but it hangs up once it starts.
+    Broken,
+    /// Someone between adds an answer of their own before it starts.
+    Meddled,
+    None,
+}
+
+type ToAnswer = Box<dyn Fn(&str) -> &'static str + Send>;
+
+/// A mail server, and what it took.
+pub struct Post {
+    pub tls: Tls,
+    pub greeting: &'static str,
+    pub size: Option<u64>,
+    /// What it answers to an address, such as "250 OK". Tests change it.
+    pub to: Mutex<ToAnswer>,
+    /// What it answers once it has a message.
+    pub end: Mutex<&'static str>,
+    /// How long it looks at a message before answering.
+    pub slow: Duration,
+    /// Whether a client went on after someone meddled.
+    pub went_on: AtomicBool,
+    pub got: Mutex<Vec<Got>>,
+}
+
+/// A message a mail server took.
+#[derive(Clone, Debug, Default)]
+pub struct Got {
+    pub hello: String,
+    pub encrypted: bool,
+    pub from: String,
+    pub to: Vec<String>,
+    pub message: Vec<u8>,
+}
+
+impl Default for Post {
+    fn default() -> Self {
+        Self {
+            tls: Tls::Works,
+            greeting: "220 ready",
+            size: Some(35_000_000),
+            to: Mutex::new(Box::new(|_| "250 OK")),
+            end: Mutex::new("250 2.0.0 OK queued"),
+            slow: Duration::ZERO,
+            went_on: AtomicBool::new(false),
+            got: Mutex::default(),
+        }
+    }
+}
+
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+
+impl Post {
+    pub fn answer_to(&self, answer: impl Fn(&str) -> &'static str + Send + 'static) {
+        *self.to.lock().unwrap() = Box::new(answer);
+    }
+
+    /// Waits until it has `count` messages, and returns them.
+    pub async fn took(&self, count: usize) -> Vec<Got> {
+        for _ in 0..200 {
+            let got = self.got.lock().unwrap().clone();
+            if got.len() >= count {
+                assert_eq!(got.len(), count);
+                return got;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never got {count}: {:?}", self.got.lock().unwrap().len());
+    }
+
+    async fn answer(&self, stream: TcpStream) -> io::Result<()> {
+        let mut talk: BufReader<Box<dyn Stream>> = BufReader::new(Box::new(stream));
+        let mut got = Got::default();
+        talk.write_all(format!("{}\r\n", self.greeting).as_bytes())
+            .await?;
+        loop {
+            let mut line = String::new();
+            if talk.read_line(&mut line).await? == 0 {
+                return Ok(());
+            }
+            let line = line.trim_end();
+            let inside = |line: &str| {
+                let start = line.find('<').unwrap() + 1;
+                line[start..line.find('>').unwrap()].to_owned()
+            };
+            let reply = match line.split([' ', ':']).next().unwrap() {
+                "EHLO" => {
+                    line[5..].clone_into(&mut got.hello);
+                    let mut reply = "250-hello\r\n".to_owned();
+                    if let Some(size) = self.size {
+                        reply.push_str(&format!("250-SIZE {size}\r\n"));
+                    }
+                    if self.tls != Tls::None && !got.encrypted {
+                        reply.push_str("250-STARTTLS\r\n");
+                    }
+                    reply + "250 HELP"
+                }
+                "STARTTLS" => {
+                    if self.tls == Tls::Meddled {
+                        talk.write_all(b"220 go on\r\n250 hello\r\n").await?;
+                        // The client hangs up rather than go on.
+                        let mut rest = Vec::new();
+                        talk.read_until(0, &mut rest).await?;
+                        self.went_on.store(!rest.is_empty(), Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    talk.write_all(b"220 go on\r\n").await?;
+                    if self.tls == Tls::Broken {
+                        return Ok(());
+                    }
+                    let stream = TlsAcceptor::from(certificate())
+                        .accept(talk.into_inner())
+                        .await?;
+                    talk = BufReader::new(Box::new(stream));
+                    got.encrypted = true;
+                    continue;
+                }
+                "MAIL" => {
+                    got.from = inside(line);
+                    "250 OK".to_owned()
+                }
+                "RCPT" => {
+                    let to = inside(line);
+                    let answer = (self.to.lock().unwrap())(&to);
+                    if answer.starts_with('2') {
+                        got.to.push(to);
+                    }
+                    answer.to_owned()
+                }
+                "DATA" => {
+                    talk.write_all(b"354 go on\r\n").await?;
+                    loop {
+                        let mut line = Vec::new();
+                        talk.read_until(b'\n', &mut line).await?;
+                        if line == b".\r\n" {
+                            break;
+                        }
+                        assert!(line.ends_with(b"\r\n"), "a line that ends by itself");
+                        let line = line.strip_prefix(b".").unwrap_or(&line);
+                        got.message.extend_from_slice(line);
+                    }
+                    tokio::time::sleep(self.slow).await;
+                    let end = *self.end.lock().unwrap();
+                    if end.starts_with('2') {
+                        self.got.lock().unwrap().push(got.clone());
+                    }
+                    end.to_owned()
+                }
+                "QUIT" => {
+                    return talk.write_all(b"221 bye\r\n").await;
+                }
+                other => format!("500 what is {other}"),
+            };
+            talk.write_all(format!("{reply}\r\n").as_bytes()).await?;
+            talk.flush().await?;
+        }
+    }
+}
+
+/// A certificate nobody vouches for, as many mail servers have.
+#[allow(deprecated)]
+fn certificate() -> Arc<ServerConfig> {
+    let made = rcgen::generate_simple_self_signed(vec!["someone.else.example".into()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key)
+            .unwrap(),
+    )
+}

@@ -177,6 +177,24 @@ pub enum Error {
     #[error("A message can go to up to 200 people.")]
     TooManyPeople,
 
+    #[error("That domain is already here.")]
+    DomainTaken,
+
+    #[error("That domain isn't here. It may have been removed.")]
+    NoDomain,
+
+    #[error("More than one person would have the address \"{0}\". Give each person their own.")]
+    AddressTaken(String),
+
+    #[error("\"{0}\" is kept for mail about the server. Choose a different address.")]
+    AddressReserved(String),
+
+    #[error(
+        "Addresses can have lowercase letters, numbers, hyphens, and underscores, with single \
+         periods between them."
+    )]
+    AddressName,
+
     #[error(transparent)]
     Storage(#[from] storage::Error),
 
@@ -337,6 +355,8 @@ pub struct Store {
     pub(crate) unread: Arc<Notify>,
     /// Rung when there may be messages to deliver.
     pub(crate) outgoing: Arc<Notify>,
+    /// Rung when there may be messages for other servers.
+    pub(crate) leaving: Arc<Notify>,
     /// Rung when the Maildir may be behind.
     pub(crate) changed: Arc<Notify>,
     /// The words in everyone's messages ([`crate::words`]).
@@ -368,6 +388,7 @@ impl Store {
             live: services.live.clone(),
             unread: Arc::default(),
             outgoing: Arc::default(),
+            leaving: Arc::default(),
             changed: Arc::default(),
             index: words::open(services).await?,
             reworded: Arc::default(),

@@ -1,19 +1,25 @@
-//! Everyone's email address: their username at the server's own name, such
-//! as `sam@home.example.com` (decision 44).
+//! Everyone's email addresses (decision 44).
 //!
-//! The server's name can change, and addresses are written into messages
-//! for good, so Mail remembers every name the server has had. Mail to
-//! someone at any of them still reaches them.
+//! Everyone has one from the start: their username at the server's own
+//! name, such as `sam@home.example.com`. With a domain of its own
+//! ([`crate::domains`]), everyone has an address there too, and new
+//! messages come from that.
+//!
+//! Names change, and addresses are written into messages for good. So Mail
+//! remembers every name the server has had, and every address someone has
+//! had at a domain. Mail to any of them still reaches them.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use accordion_core::db::Database;
-use accordion_core::identity::{self, Identity, User};
+use accordion_core::db::rusqlite::{self, Transaction};
+use accordion_core::identity::{Identity, User};
 use accordion_core::sql_now;
 use accordion_module::{ApiError, Services};
 use accordion_types::UserId;
 use tokio::sync::watch;
 
+use crate::domains::{self, plain_domain};
 use crate::message::Person;
 use crate::store::Error;
 
@@ -21,12 +27,22 @@ use crate::store::Error;
 /// what the setup wizard answers to on the home network.
 const UNNAMED: &str = "accordion.local";
 
+/// Names other servers expect to reach whoever runs the mail at, or that
+/// messages from Accordion itself have, so nobody gets them.
+const RESERVED: [&str; 4] = ["abuse", "mailer-daemon", "postmaster", "security"];
+
+/// The longest name before the @, as SMTP has it.
+const MAX_NAME: usize = 64;
+
 /// Someone who has an address on this server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Local {
     pub id: UserId,
     pub name: String,
+    /// What their messages come from.
     pub address: String,
+    /// Every address that reaches them, in lowercase.
+    pub all: BTreeSet<String>,
 }
 
 impl Local {
@@ -44,7 +60,9 @@ pub(crate) enum Destination {
     Local(Local),
     /// The address is this server's, but nobody has it.
     Nobody,
-    /// It's on another server.
+    /// It's on another server, at this domain, as DNS has it.
+    Outside(String),
+    /// It's on another server, and this one has no domain to send from.
     Elsewhere,
     /// It isn't an address.
     Invalid,
@@ -57,6 +75,41 @@ pub(crate) struct Addresses {
     server: watch::Receiver<Option<String>>,
 }
 
+/// Everyone's addresses, as they are now.
+pub(crate) struct Directory {
+    /// The server's own name.
+    host: String,
+    /// Every name it has had.
+    hosts: BTreeSet<String>,
+    people: BTreeMap<UserId, Known>,
+    /// The domains that are on, the main one first.
+    domains: Vec<Names>,
+}
+
+struct Known {
+    user: User,
+    has_password: bool,
+    turned_off: bool,
+}
+
+/// Who has each address at a domain.
+#[derive(Default)]
+struct Names {
+    domain: String,
+    people: HashMap<String, UserId>,
+    current: HashMap<UserId, String>,
+}
+
+/// One address at a domain, for the admin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Assigned {
+    pub person: UserId,
+    /// Such as "Sam".
+    pub display_name: String,
+    /// What comes before the @.
+    pub name: String,
+}
+
 impl Addresses {
     pub(crate) fn new(services: &Services) -> Self {
         Self {
@@ -66,20 +119,26 @@ impl Addresses {
         }
     }
 
-    /// What comes after the @ in new messages.
+    /// The server's own name, as addresses have it.
     pub(crate) fn host(&self) -> String {
-        self.server
-            .borrow()
-            .as_deref()
-            .unwrap_or(UNNAMED)
-            .to_ascii_lowercase()
+        self.server_name().unwrap_or_else(|| UNNAMED.to_owned())
+    }
+
+    /// The server's name in DNS, once it has one.
+    pub(crate) fn server_name(&self) -> Option<String> {
+        self.server.borrow().as_deref().map(str::to_ascii_lowercase)
+    }
+
+    /// The name this server sends to others from, such as
+    /// `mail.home.example.com`.
+    pub(crate) fn sender(&self) -> Option<String> {
+        Some(format!("{SENDER}.{}", self.server_name()?))
     }
 
     /// Remembers the server's name, now that messages are about to carry
-    /// it. Returns it.
-    pub(crate) async fn remember(&self) -> Result<String, Error> {
-        let host = self.host();
-        let name = host.clone();
+    /// it.
+    pub(crate) async fn remember(&self) -> Result<(), Error> {
+        let name = self.host();
         self.db
             .write(move |tx| {
                 tx.prepare_cached(concat!(
@@ -91,78 +150,370 @@ impl Addresses {
             })
             .await
             .map_err(Error::from)?;
-        Ok(host)
+        Ok(())
     }
 
-    /// Every name after the @ that's this server's: the one it has, and
-    /// the ones it had.
-    pub(crate) async fn hosts(&self) -> Result<BTreeSet<String>, Error> {
-        let mut hosts: BTreeSet<String> = self
+    /// Everyone's addresses. Someone new gets one at each domain here, the
+    /// first time anyone looks.
+    pub(crate) async fn directory(&self) -> Result<Directory, ApiError> {
+        let people: BTreeMap<UserId, Known> = self
+            .identity
+            .members()
+            .await?
+            .into_iter()
+            .map(|member| {
+                let known = Known {
+                    has_password: member.has_password,
+                    turned_off: member.turned_off,
+                    user: member.user,
+                };
+                (known.user.id, known)
+            })
+            .collect();
+        let (mut hosts, mut names) = self
             .db
             .read(|conn| {
-                conn.prepare("SELECT name FROM mail_hosts")?
+                let hosts: BTreeSet<String> = conn
+                    .prepare_cached("SELECT name FROM mail_hosts")?
                     .query_map([], |row| row.get(0))?
-                    .collect::<Result<_, _>>()
-                    .map_err(Error::from)
+                    .collect::<Result<_, _>>()?;
+                Ok::<_, Error>((hosts, names(conn)?))
             })
             .await?;
-        hosts.insert(self.host());
-        Ok(hosts)
+        let missing = names.iter().any(|one| {
+            people.keys().any(|id| !one.current.contains_key(id))
+                || one.people.values().any(|id| !people.contains_key(id))
+        });
+        if missing {
+            let usernames = usernames(&people);
+            let on: Vec<String> = names.iter().map(|one| one.domain.clone()).collect();
+            names = self
+                .db
+                .write(move |tx| {
+                    for domain in on {
+                        fill(tx, &domain, &usernames)?;
+                    }
+                    self::names(tx)
+                })
+                .await
+                .map_err(Error::from)?;
+        }
+        let host = self.host();
+        hosts.insert(host.clone());
+        Ok(Directory {
+            host,
+            hosts,
+            people,
+            domains: names,
+        })
+    }
+
+    /// The address `user`'s messages come from.
+    pub(crate) async fn of(&self, user: &User) -> Result<Local, ApiError> {
+        Ok(self.directory().await?.of(user))
+    }
+
+    /// Everyone's address at a domain, by name, whether it's on yet or not.
+    pub(crate) async fn assigned(&self, domain: &str) -> Result<Vec<Assigned>, ApiError> {
+        let people = self.directory().await?.people;
+        let usernames = usernames(&people);
+        let domain = domain.to_owned();
+        let rows: Vec<(UserId, String)> = self
+            .db
+            .write(move |tx| {
+                fill(tx, &domain, &usernames)?;
+                tx.prepare_cached(
+                    "SELECT person, name FROM mail_addresses WHERE domain = ?1 AND current = 1",
+                )?
+                .query_map([&domain], |row| {
+                    Ok((UserId::from_uuid(row.get(0)?), row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()
+            })
+            .await
+            .map_err(Error::from)?;
+        let mut assigned: Vec<Assigned> = rows
+            .into_iter()
+            .filter_map(|(person, name)| {
+                let display_name = people.get(&person)?.user.display_name.clone();
+                Some(Assigned {
+                    person,
+                    display_name,
+                    name,
+                })
+            })
+            .collect();
+        assigned.sort_by_cached_key(|one| (one.display_name.to_lowercase(), one.name.clone()));
+        Ok(assigned)
+    }
+
+    /// Gives people the addresses in `wanted` at a domain, and turns it on.
+    /// Someone's old address goes on reaching them, until somebody else
+    /// gets it.
+    pub(crate) async fn assign(
+        &self,
+        domain: &str,
+        wanted: Vec<(UserId, String)>,
+    ) -> Result<(), Error> {
+        let mut taken = HashSet::new();
+        for (_, name) in &wanted {
+            check_name(name)?;
+            if !taken.insert(name.clone()) {
+                return Err(Error::AddressTaken(name.clone()));
+            }
+        }
+        let domain = domain.to_owned();
+        self.db
+            .write(move |tx| {
+                for (_, name) in &wanted {
+                    // Someone who isn't in `wanted` keeps theirs.
+                    let holder: Option<UserId> = tx
+                        .prepare_cached(
+                            "SELECT person FROM mail_addresses
+                             WHERE domain = ?1 AND name = ?2 AND current = 1",
+                        )?
+                        .query_map((&domain, name), |row| Ok(UserId::from_uuid(row.get(0)?)))?
+                        .next()
+                        .transpose()?;
+                    if holder.is_some_and(|holder| !wanted.iter().any(|(id, _)| *id == holder)) {
+                        return Err(Error::AddressTaken(name.clone()));
+                    }
+                }
+                for (person, _) in &wanted {
+                    tx.prepare_cached(
+                        "UPDATE mail_addresses SET current = 0 WHERE domain = ?1 AND person = ?2",
+                    )?
+                    .execute((&domain, person.as_uuid()))?;
+                }
+                for (person, name) in &wanted {
+                    give(tx, &domain, name, *person)?;
+                }
+                domains::turn_on(tx, &domain)?;
+                Ok(())
+            })
+            .await
+    }
+}
+
+/// The label this server sends from, under its name.
+pub(crate) const SENDER: &str = "mail";
+
+impl Directory {
+    /// What comes after the @ in new messages.
+    pub(crate) fn main(&self) -> &str {
+        self.domains
+            .first()
+            .map_or(self.host.as_str(), |names| names.domain.as_str())
+    }
+
+    /// Every name after the @ where an address nobody here has goes nowhere.
+    pub(crate) fn only_here(&self) -> BTreeSet<String> {
+        let shared = |host: &&String| !self.domains.iter().any(|names| names.domain == **host);
+        self.hosts.iter().filter(shared).cloned().collect()
+    }
+
+    /// Whether mail can go to other servers: it has a domain to come from.
+    pub(crate) fn sends_outside(&self) -> bool {
+        !self.domains.is_empty()
     }
 
     pub(crate) fn of(&self, user: &User) -> Local {
+        let mut all: BTreeSet<String> = self
+            .hosts
+            .iter()
+            .map(|host| format!("{}@{host}", user.username))
+            .collect();
+        for names in &self.domains {
+            all.extend(
+                names
+                    .people
+                    .iter()
+                    .filter(|(_, person)| **person == user.id)
+                    .map(|(name, _)| format!("{name}@{}", names.domain)),
+            );
+        }
+        let at_domain = self.domains.first().and_then(|names| {
+            let name = names.current.get(&user.id)?;
+            Some(format!("{name}@{}", names.domain))
+        });
         Local {
             id: user.id,
             name: user.display_name.clone(),
-            address: format!("{}@{}", user.username, self.host()),
+            address: at_domain.unwrap_or_else(|| format!("{}@{}", user.username, self.host)),
+            all,
         }
     }
 
     /// Everyone who can sign in, by name.
-    pub(crate) async fn people(&self) -> Result<Vec<Local>, identity::Error> {
+    pub(crate) fn people(&self) -> Vec<Local> {
         let mut people: Vec<Local> = self
-            .identity
-            .members()
-            .await?
-            .iter()
-            .filter(|member| member.has_password && !member.turned_off)
-            .map(|member| self.of(&member.user))
+            .people
+            .values()
+            .filter(|known| known.has_password && !known.turned_off)
+            .map(|known| self.of(&known.user))
             .collect();
         people.sort_by_cached_key(|one| (one.name.to_lowercase(), one.address.clone()));
-        Ok(people)
+        people
     }
 
-    /// Where mail to each of `addresses` goes, in the same order.
-    pub(crate) async fn find(&self, addresses: &[&str]) -> Result<Vec<Destination>, ApiError> {
-        let hosts = self.hosts().await?;
-        // Someone who hasn't set a password yet finds it when they do. An
-        // account that's turned off takes no mail.
-        let people: HashMap<String, Local> = self
-            .identity
-            .members()
-            .await?
+    /// Whoever has an address, even if their account is turned off.
+    fn holder(&self, name: &str, host: &str) -> Option<&Known> {
+        let at_domain = self
+            .domains
             .iter()
-            .filter(|member| !member.turned_off)
-            .map(|member| (member.user.username.clone(), self.of(&member.user)))
-            .collect();
-        Ok(addresses
-            .iter()
-            .map(|address| {
-                let address = address.trim().to_ascii_lowercase();
-                match address.rsplit_once('@') {
-                    Some((name, host)) if is_address(name, host) => {
-                        if !hosts.contains(host) {
-                            return Destination::Elsewhere;
-                        }
-                        match people.get(name) {
-                            Some(person) => Destination::Local(person.clone()),
-                            None => Destination::Nobody,
-                        }
-                    }
-                    _ => Destination::Invalid,
-                }
+            .find(|names| names.domain == host)
+            .and_then(|names| names.people.get(name))
+            .and_then(|id| self.people.get(id));
+        at_domain.or_else(|| {
+            self.hosts.contains(host).then(|| {
+                self.people
+                    .values()
+                    .find(|known| known.user.username == name)
+            })?
+        })
+    }
+
+    /// Every address of whoever has this one, or `None` if it isn't
+    /// anyone's here.
+    pub(crate) fn same_person(&self, address: &str) -> Option<BTreeSet<String>> {
+        let address = address.trim().to_lowercase();
+        let (name, host) = address.rsplit_once('@')?;
+        Some(self.of(&self.holder(name, host)?.user).all)
+    }
+
+    /// Where mail to an address goes.
+    pub(crate) fn find(&self, address: &str) -> Destination {
+        let address = address.trim().to_lowercase();
+        let Some((name, host)) = address
+            .rsplit_once('@')
+            .filter(|(name, host)| is_address(name, host))
+        else {
+            return Destination::Invalid;
+        };
+        match self.holder(name, host) {
+            // Someone who hasn't set a password yet finds it when they do.
+            // An account that's turned off takes no mail.
+            Some(known) if known.turned_off => return Destination::Nobody,
+            Some(known) => return Destination::Local(self.of(&known.user)),
+            None => {}
+        }
+        if self.only_here().contains(host) {
+            return Destination::Nobody;
+        }
+        // Until mail for a domain comes here, the people at it who aren't
+        // on this server get theirs where they always have.
+        match plain_domain(host) {
+            None => Destination::Invalid,
+            Some(_) if !self.sends_outside() => Destination::Elsewhere,
+            Some(domain) => Destination::Outside(domain),
+        }
+    }
+}
+
+fn usernames(people: &BTreeMap<UserId, Known>) -> Vec<(UserId, String)> {
+    people
+        .values()
+        .map(|known| (known.user.id, known.user.username.clone()))
+        .collect()
+}
+
+/// Who has what at each domain that's on, the main one first.
+fn names(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Names>> {
+    let mut found: Vec<Names> = conn
+        .prepare_cached(
+            "SELECT name FROM mail_domains WHERE turned_on = 1 ORDER BY main DESC, name",
+        )?
+        .query_map([], |row| {
+            Ok(Names {
+                domain: row.get(0)?,
+                ..Names::default()
             })
-            .collect())
+        })?
+        .collect::<Result<_, _>>()?;
+    for names in &mut found {
+        let mut rows = conn
+            .prepare_cached("SELECT name, person, current FROM mail_addresses WHERE domain = ?1")?;
+        let mut rows = rows.query([&names.domain])?;
+        while let Some(row) = rows.next()? {
+            let (name, person): (String, _) = (row.get(0)?, UserId::from_uuid(row.get(1)?));
+            if row.get(2)? {
+                names.current.insert(person, name.clone());
+            }
+            names.people.insert(name, person);
+        }
+    }
+    Ok(found)
+}
+
+/// Gives everyone without an address at `domain` one: their username, or
+/// with a number after it if someone has that. Addresses of deleted
+/// accounts are free again.
+fn fill(tx: &Transaction<'_>, domain: &str, people: &[(UserId, String)]) -> rusqlite::Result<()> {
+    let mut taken = HashMap::new();
+    let mut current = HashSet::new();
+    let rows: Vec<(String, UserId, bool)> = tx
+        .prepare_cached("SELECT name, person, current FROM mail_addresses WHERE domain = ?1")?
+        .query_map([domain], |row| {
+            Ok((row.get(0)?, UserId::from_uuid(row.get(1)?), row.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    for (name, person, is_current) in rows {
+        if !people.iter().any(|(id, _)| *id == person) {
+            tx.execute(
+                "DELETE FROM mail_addresses WHERE domain = ?1 AND name = ?2",
+                (domain, &name),
+            )?;
+            continue;
+        }
+        if is_current {
+            current.insert(person);
+        }
+        taken.insert(name, person);
+    }
+    for (person, username) in people {
+        if current.contains(person) {
+            continue;
+        }
+        let name = std::iter::once(username.clone())
+            .chain((2..).map(|number| format!("{username}{number}")))
+            .find(|name| {
+                !RESERVED.contains(&name.as_str())
+                    && taken.get(name).is_none_or(|holder| holder == person)
+            })
+            .expect("there's always another number");
+        give(tx, domain, &name, *person)?;
+        taken.insert(name, *person);
+    }
+    Ok(())
+}
+
+/// Makes `name` the address of `person`, who has no current one.
+fn give(tx: &Transaction<'_>, domain: &str, name: &str, person: UserId) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO mail_addresses (domain, name, person, current) VALUES (?1, ?2, ?3, 1)
+         ON CONFLICT (domain, name) DO UPDATE SET person = excluded.person, current = 1",
+    )?
+    .execute((domain, name, person.as_uuid()))?;
+    Ok(())
+}
+
+/// Checks what comes before the @ in an address someone gets. It keeps to
+/// what every mail program and website takes.
+fn check_name(name: &str) -> Result<(), Error> {
+    if RESERVED.contains(&name) {
+        return Err(Error::AddressReserved(name.to_owned()));
+    }
+    let fits = !name.is_empty()
+        && name.len() <= MAX_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_".contains(&b))
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..");
+    match fits {
+        true => Ok(()),
+        false => Err(Error::AddressName),
     }
 }
 
@@ -179,7 +530,7 @@ fn is_address(name: &str, host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_address;
+    use super::{check_name, is_address};
 
     #[test]
     fn tells_addresses_from_other_words() {
@@ -193,6 +544,27 @@ mod tests {
             ("sam", "example.com>", false),
         ] {
             assert_eq!(is_address(name, host), is, "{name}@{host}");
+        }
+    }
+
+    #[test]
+    fn checks_the_names_people_get() {
+        for name in ["sam", "sam.lee", "sam-lee_2", "7"] {
+            assert!(check_name(name).is_ok(), "{name}");
+        }
+        for name in [
+            "",
+            "Sam",
+            ".sam",
+            "sam.",
+            "sam..lee",
+            "sam lee",
+            "sam@lee",
+            "s\u{e5}m",
+            "postmaster",
+            "sam+news",
+        ] {
+            assert!(check_name(name).is_err(), "{name}");
         }
     }
 }

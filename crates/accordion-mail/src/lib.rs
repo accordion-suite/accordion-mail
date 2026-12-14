@@ -12,13 +12,17 @@ mod api;
 mod bell;
 mod compose;
 mod conversations;
+mod domains;
 mod drafts;
 mod maildir;
 pub mod message;
+mod outside;
 mod queue;
 mod reader;
 mod search;
 pub mod show;
+mod sign;
+mod smtp;
 mod store;
 mod threads;
 mod words;
@@ -31,7 +35,7 @@ use accordion_module::{BoxFuture, Module, Routes, Services, StartError, Started,
 pub use bell::Ringing;
 pub use conversations::{Change, Chosen, Conversation, Counted, Place, View, Was};
 pub use drafts::{Answers, Draft, How};
-pub use queue::Undelivered;
+pub use queue::{Undelivered, Waits};
 pub use search::{Found, Wanted, Who};
 pub use store::{Error, Flag, Mailbox, Message, New, READ_TRIES, Reading, Role, Store};
 
@@ -48,6 +52,7 @@ static MIGRATIONS: &[Migration] = &[
     drafts::MIGRATION,
     words::MIGRATION,
     bell::MIGRATION,
+    domains::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.
@@ -109,10 +114,16 @@ impl Module for Mail {
             let addresses = addresses::Addresses::new(&services);
             let state = api::MailState::new(&services, store.clone(), addresses.clone());
             let api = api::routes(state);
+            if !domains::all(&services.db).await?.is_empty() {
+                // Other servers find this one by it.
+                services.internet.publish(Some(addresses::SENDER));
+            }
+            let outside = outside::Outside::new(store.clone(), &services, addresses.clone());
             let queue = queue::Queue::new(store.clone(), &services, addresses);
             let indexer = words::Indexer::new(store.clone(), &services);
             let reader = reader::Reader::new(store, &services);
-            let (stopped, delivering, indexing, reading) = (
+            let (stopped, delivering, sending, indexing, reading) = (
+                stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
@@ -127,6 +138,7 @@ impl Module for Mail {
                     tokio::join!(
                         maildir.run(stopped),
                         queue.run(delivering),
+                        outside.run(sending),
                         indexer.run(indexing),
                         reader.run(reading)
                     );
