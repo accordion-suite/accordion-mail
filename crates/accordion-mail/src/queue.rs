@@ -99,6 +99,10 @@ pub enum Waits {
     Unreachable,
     /// What their mail server said.
     Said(String),
+    /// Their domain asks for encryption its servers' didn't pass.
+    Insecure,
+    /// The relay this server sends through didn't take it.
+    Relay,
 }
 
 impl Queue {

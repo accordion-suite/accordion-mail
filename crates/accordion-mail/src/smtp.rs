@@ -1,11 +1,12 @@
-//! Handing a message to the servers that take a domain's mail (SMTP).
+//! Handing a message to the servers that take a domain's mail (SMTP), or
+//! to a relay that passes it on.
 //!
 //! Accordion looks up the domain's servers and tries them in turn. What a
 //! server answers decides whether someone has the message, won't get it, or
 //! is tried again later. The connection is encrypted whenever the other
-//! server offers it. Its certificate isn't checked, as between mail servers
-//! generally: many have none that would pass, and refusing those would mean
-//! sending in the clear instead.
+//! server offers it, and checked as far as the domain asks ([`crate::tls`]).
+//! A relay is always encrypted, with a certificate that's valid for its
+//! name, before it gets a password.
 
 use std::fmt;
 use std::io;
@@ -14,15 +15,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use accordion_module::Internet;
-use accordion_module::internet::{LookupError, MailServer};
+use accordion_module::internet::{Dane, LookupError, MailServer};
+use base64ct::{Base64, Encoding};
 use ring::rand::{SecureRandom, SystemRandom};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use rustls::pki_types::ServerName;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+
+use crate::relay::Relay;
+use crate::sts::Policy;
+use crate::tls::{self, Check, Security};
 
 /// The port mail servers listen on.
 const PORT: u16 = 25;
@@ -69,6 +72,11 @@ pub(crate) enum Reason {
     TooLarge(u64),
     /// What the server said.
     Said(String),
+    /// The domain asks for checked encryption, and its servers' didn't
+    /// pass.
+    Insecure,
+    /// The relay didn't take it, for this reason.
+    Relay(String),
 }
 
 impl Reason {
@@ -79,6 +87,8 @@ impl Reason {
             Self::Unreachable => "unreachable:".to_owned(),
             Self::TooLarge(most) => format!("large:{most}"),
             Self::Said(said) => format!("said:{said}"),
+            Self::Insecure => "insecure:".to_owned(),
+            Self::Relay(why) => format!("relay:{why}"),
         }
     }
 
@@ -87,6 +97,8 @@ impl Reason {
             Some(("none", _)) => Self::NoServer,
             Some(("large", most)) => Self::TooLarge(most.parse().unwrap_or_default()),
             Some(("said", said)) => Self::Said(said.to_owned()),
+            Some(("insecure", _)) => Self::Insecure,
+            Some(("relay", why)) => Self::Relay(why.to_owned()),
             _ => Self::Unreachable,
         }
     }
@@ -114,26 +126,60 @@ pub(crate) struct Parcel<'a> {
     pub message: &'a [u8],
 }
 
+/// Which way a message goes.
+pub(crate) enum Way<'a> {
+    /// To the servers that take the domain's mail, keeping to its MTA-STS
+    /// policy if it has one that's enforced.
+    Direct(Option<&'a Policy>),
+    /// Through the sender's domain's relay.
+    Relay(&'a Relay),
+}
+
 /// Delivers a message to everyone in `parcel`, as far as their servers let
 /// it.
-pub(crate) async fn deliver(internet: &dyn Internet, parcel: &Parcel<'_>) -> Report {
-    let all = |outcome: Outcome| Report {
+pub(crate) async fn deliver(internet: &dyn Internet, parcel: &Parcel<'_>, way: Way<'_>) -> Report {
+    match way {
+        Way::Direct(policy) => direct(internet, parcel, policy).await,
+        Way::Relay(relay) => through(internet, parcel, relay).await,
+    }
+}
+
+fn all(parcel: &Parcel<'_>, outcome: Outcome) -> Report {
+    Report {
         server: None,
         outcomes: vec![outcome; parcel.to.len()],
-    };
+    }
+}
+
+async fn direct(internet: &dyn Internet, parcel: &Parcel<'_>, policy: Option<&Policy>) -> Report {
     let servers = match servers(internet, parcel.domain).await {
         Ok(servers) => servers,
-        Err(outcome) => return all(outcome),
+        Err(outcome) => return all(parcel, outcome),
     };
     let mut server = None;
-    let mut best = None;
+    let mut best: Option<Failed> = None;
+    let mut keep = |failed: Failed| {
+        // What a server said beats not reaching one, and a server that may
+        // take it later beats one that won't.
+        if best.as_ref().is_none_or(|best| failed.rank() > best.rank()) {
+            best = Some(failed);
+        }
+    };
     for host in servers {
+        let security = match security(internet, parcel.domain, &host, policy).await {
+            Ok(security) => security,
+            Err(failed) => {
+                tracing::debug!(%host, %failed, "a mail server can't be sent to safely");
+                keep(failed);
+                continue;
+            }
+        };
         let addresses = match internet.addresses(&host).await {
             Ok(addresses) => reachable(addresses),
             Err(_) => continue,
         };
         for address in addresses {
-            match at(internet, address, &host, parcel).await {
+            match at(internet, address, &host, parcel, &security).await {
                 Ok(outcomes) => {
                     return Report {
                         server: Some(host),
@@ -145,27 +191,50 @@ pub(crate) async fn deliver(internet: &dyn Internet, parcel: &Parcel<'_>) -> Rep
                     if matches!(failed, Failed::Said { .. }) {
                         server = Some(host.clone());
                     }
-                    // What a server said beats not reaching one, and a
-                    // server that may take it later beats one that won't.
-                    let rank = |failed: &Failed| match failed {
-                        Failed::Said { later: true, .. } => 2,
-                        Failed::Said { later: false, .. } => 1,
-                        Failed::Broken(_) => 0,
-                    };
-                    if best.as_ref().is_none_or(|best| rank(&failed) > rank(best)) {
-                        best = Some(failed);
-                    }
+                    keep(failed);
                 }
             }
         }
     }
     Report {
         server,
-        ..all(match best {
-            Some(Failed::Said { later: false, said }) => Outcome::Refused(Reason::Said(said)),
-            Some(Failed::Said { later: true, said }) => Outcome::Later(Reason::Said(said)),
-            Some(Failed::Broken(_)) | None => Outcome::Later(Reason::Unreachable),
-        })
+        ..all(
+            parcel,
+            match best {
+                Some(Failed::Said { later: false, said }) => Outcome::Refused(Reason::Said(said)),
+                Some(Failed::Said { later: true, said }) => Outcome::Later(Reason::Said(said)),
+                Some(Failed::Insecure(_)) => Outcome::Later(Reason::Insecure),
+                Some(Failed::Broken(_)) | None => Outcome::Later(Reason::Unreachable),
+            },
+        )
+    }
+}
+
+/// How the connection to `host` has to be. Signed TLSA records come first,
+/// then the domain's MTA-STS policy (RFC 8461, section 2). A server the
+/// policy doesn't name isn't sent to at all.
+async fn security(
+    internet: &dyn Internet,
+    domain: &str,
+    host: &str,
+    policy: Option<&Policy>,
+) -> Result<Security, Failed> {
+    match internet.dane(domain, host).await {
+        Ok(Dane::Records(records)) => return Ok(Security::dane(records)),
+        Ok(Dane::None) | Err(LookupError::NoName | LookupError::NoRecord) => {}
+        // Someone in between may have changed the answer.
+        Err(LookupError::Failed(why)) => {
+            return Err(Failed::Insecure(format!(
+                "its TLSA records couldn't be checked: {why}"
+            )));
+        }
+    }
+    match policy {
+        Some(policy) if !policy.allows(host) => Err(Failed::Insecure(
+            "the domain's MTA-STS policy doesn't name it".to_owned(),
+        )),
+        Some(_) => Ok(Security::valid()),
+        None => Ok(Security::opportunistic()),
     }
 }
 
@@ -178,7 +247,7 @@ pub(crate) async fn greets(internet: &dyn Internet, domain: &str, hello: &str) -
     for host in servers.iter().take(2) {
         let addresses = internet.addresses(host).await.unwrap_or_default();
         for address in reachable(addresses) {
-            let Ok(mut talk) = Talk::start(internet, address).await else {
+            let Ok(mut talk) = Talk::start(internet, SocketAddr::new(address, PORT)).await else {
                 continue;
             };
             if talk.hello(hello).await.is_ok() {
@@ -237,8 +306,13 @@ fn order(servers: &mut [MailServer]) {
 /// network, which a stranger's record could name.
 fn reachable(addresses: Vec<IpAddr>) -> Vec<IpAddr> {
     let outside: Vec<IpAddr> = addresses.into_iter().filter(is_outside).collect();
-    let ipv4: Vec<IpAddr> = outside.iter().copied().filter(IpAddr::is_ipv4).collect();
-    let mut some = if ipv4.is_empty() { outside } else { ipv4 };
+    first_few(outside)
+}
+
+/// IPv4 addresses first, and only a few.
+fn first_few(addresses: Vec<IpAddr>) -> Vec<IpAddr> {
+    let ipv4: Vec<IpAddr> = addresses.iter().copied().filter(IpAddr::is_ipv4).collect();
+    let mut some = if ipv4.is_empty() { addresses } else { ipv4 };
     some.truncate(MAX_ADDRESSES);
     some
 }
@@ -269,14 +343,32 @@ fn is_outside(address: &IpAddr) -> bool {
 /// Why one server didn't take a message, so the next is tried.
 #[derive(Debug)]
 enum Failed {
-    Said { later: bool, said: String },
+    Said {
+        later: bool,
+        said: String,
+    },
+    /// Its encryption isn't what the domain asks for.
+    Insecure(String),
     Broken(io::Error),
+}
+
+impl Failed {
+    /// Which is worth telling the sender, of the ways servers failed.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Said { later: true, .. } => 3,
+            Self::Said { later: false, .. } => 2,
+            Self::Insecure(_) => 1,
+            Self::Broken(_) => 0,
+        }
+    }
 }
 
 impl fmt::Display for Failed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Said { said, .. } => f.write_str(said),
+            Self::Insecure(why) => f.write_str(why),
             Self::Broken(err) => write!(f, "{err}"),
         }
     }
@@ -294,24 +386,43 @@ async fn at(
     address: IpAddr,
     host: &str,
     parcel: &Parcel<'_>,
+    security: &Security,
 ) -> Result<Vec<Outcome>, Failed> {
-    let mut talk = Talk::start(internet, address).await?;
+    let to = SocketAddr::new(address, PORT);
+    let mut talk = Talk::start(internet, to).await?;
     let mut offers = talk.hello(parcel.hello).await?;
     if offers.tls {
-        match talk.encrypt(host).await {
+        match talk.encrypt(host, &security.check).await {
             Ok(encrypted) => {
                 talk = encrypted;
                 offers = talk.hello(parcel.hello).await?;
+            }
+            Err(err) if security.required => {
+                return Err(Failed::Insecure(format!(
+                    "its encryption didn't pass: {err}"
+                )));
             }
             // Offered, but it doesn't work. In the clear is how it would go
             // to a server that doesn't offer it.
             Err(err) => {
                 tracing::debug!(%host, %err, "a mail server's encryption doesn't work");
-                talk = Talk::start(internet, address).await?;
+                talk = Talk::start(internet, to).await?;
                 offers = talk.hello(parcel.hello).await?;
             }
         }
+    } else if security.required {
+        talk.quit().await;
+        return Err(Failed::Insecure("it doesn't offer encryption".to_owned()));
     }
+    hand_over(talk, &offers, parcel).await
+}
+
+/// Gives the message to a server that's ready for it.
+async fn hand_over(
+    mut talk: Talk,
+    offers: &Offers,
+    parcel: &Parcel<'_>,
+) -> Result<Vec<Outcome>, Failed> {
     if let Some(most) = offers.size
         && parcel.message.len() as u64 > most
     {
@@ -356,6 +467,117 @@ async fn at(
     }
     talk.quit().await;
     Ok(outcomes)
+}
+
+// Relays.
+
+/// Delivers a message through a relay. What the relay says about each
+/// address counts as a server's would. When the relay itself doesn't work,
+/// such as when it refuses the password, everyone waits, so an admin can
+/// fix it before anyone hears their message didn't arrive.
+async fn through(internet: &dyn Internet, parcel: &Parcel<'_>, relay: &Relay) -> Report {
+    let mut why = None;
+    for to in relay_addresses(internet, relay).await {
+        match relay_at(internet, to, relay, parcel).await {
+            Ok(outcomes) => {
+                return Report {
+                    server: Some(relay.host.clone()),
+                    outcomes,
+                };
+            }
+            Err(failed) => {
+                tracing::debug!(host = %relay.host, %failed, "a relay didn't take a message");
+                why = Some(failed.to_string());
+            }
+        }
+    }
+    let why = why.unwrap_or_else(|| format!("Accordion couldn't find {}.", relay.host));
+    all(parcel, Outcome::Later(Reason::Relay(why)))
+}
+
+async fn relay_addresses(internet: &dyn Internet, relay: &Relay) -> Vec<SocketAddr> {
+    let addresses = internet.addresses(&relay.host).await.unwrap_or_default();
+    first_few(addresses)
+        .into_iter()
+        .map(|address| SocketAddr::new(address, relay.port))
+        .collect()
+}
+
+async fn relay_at(
+    internet: &dyn Internet,
+    to: SocketAddr,
+    relay: &Relay,
+    parcel: &Parcel<'_>,
+) -> Result<Vec<Outcome>, Failed> {
+    let (talk, offers) = relay_open(internet, to, relay, parcel.hello).await?;
+    hand_over(talk, &offers, parcel).await
+}
+
+/// Connects to a relay, encrypted with a certificate that's valid for its
+/// name, and signs in.
+async fn relay_open(
+    internet: &dyn Internet,
+    to: SocketAddr,
+    relay: &Relay,
+    hello: &str,
+) -> Result<(Talk, Offers), Failed> {
+    let mut talk = match relay.starts_encrypted() {
+        true => Talk::start_encrypted(internet, to, &relay.host).await?,
+        false => Talk::start(internet, to).await?,
+    };
+    let mut offers = talk.hello(hello).await?;
+    if !relay.starts_encrypted() {
+        if !offers.tls {
+            talk.quit().await;
+            return Err(Failed::Insecure(format!(
+                "{} doesn't offer encryption, so Accordion didn't send it the password.",
+                relay.host
+            )));
+        }
+        talk = talk
+            .encrypt(&relay.host, &Check::Valid)
+            .await
+            .map_err(|err| {
+                Failed::Insecure(format!(
+                    "{}'s certificate isn't valid for its name, so Accordion didn't send it the \
+                 password ({err}).",
+                    relay.host
+                ))
+            })?;
+        offers = talk.hello(hello).await?;
+    }
+    talk.sign_in(&offers, &relay.username, &relay.password)
+        .await?;
+    Ok((talk, offers))
+}
+
+/// Connects to a relay and signs in, to see that its settings work.
+pub(crate) async fn check_relay(
+    internet: &dyn Internet,
+    relay: &Relay,
+    hello: &str,
+) -> Result<(), String> {
+    let mut why = None;
+    for to in relay_addresses(internet, relay).await {
+        match relay_open(internet, to, relay, hello).await {
+            Ok((talk, _)) => {
+                talk.quit().await;
+                return Ok(());
+            }
+            Err(failed) => why = Some(failed),
+        }
+    }
+    Err(match why {
+        Some(Failed::Broken(err)) => format!(
+            "Accordion couldn't reach {} on port {} ({err}). Check the server and port.",
+            relay.host, relay.port
+        ),
+        Some(failed) => failed.to_string(),
+        None => format!(
+            "Accordion couldn't find {}. Check the server's name.",
+            relay.host
+        ),
+    })
 }
 
 /// What a server answered.
@@ -405,6 +627,8 @@ struct Offers {
     tls: bool,
     /// The largest message it takes, if it says.
     size: Option<u64>,
+    /// The ways it lets clients sign in, such as `PLAIN`.
+    auth: Vec<String>,
 }
 
 trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -415,14 +639,36 @@ struct Talk(BufReader<Box<dyn Connection>>);
 
 impl Talk {
     /// Connects, and waits for the server's greeting.
-    async fn start(internet: &dyn Internet, address: IpAddr) -> Result<Self, Failed> {
-        let stream = within(CONNECT, internet.connect(SocketAddr::new(address, PORT))).await?;
-        let mut talk = Self(BufReader::new(Box::new(stream)));
-        let greeting = within(ANSWER, talk.answer()).await?;
+    async fn start(internet: &dyn Internet, to: SocketAddr) -> Result<Self, Failed> {
+        let stream = within(CONNECT, internet.connect(to)).await?;
+        Self::greeted(Self(BufReader::new(Box::new(stream)))).await
+    }
+
+    /// Connects encrypted from the start, as on port 465, and waits for the
+    /// greeting.
+    async fn start_encrypted(
+        internet: &dyn Internet,
+        to: SocketAddr,
+        host: &str,
+    ) -> Result<Self, Failed> {
+        let stream = within(CONNECT, internet.connect(to)).await?;
+        let stream = tls_connect(host, &Check::Valid, stream)
+            .await
+            .map_err(|err| {
+                Failed::Insecure(format!(
+                    "{host}'s certificate isn't valid for its name, so Accordion didn't send it \
+                     the password ({err})."
+                ))
+            })?;
+        Self::greeted(Self(BufReader::new(Box::new(stream)))).await
+    }
+
+    async fn greeted(mut self) -> Result<Self, Failed> {
+        let greeting = within(ANSWER, self.answer()).await?;
         if !greeting.is_yes() {
             return Err(greeting.refusal());
         }
-        Ok(talk)
+        Ok(self)
     }
 
     async fn hello(&mut self, name: &str) -> Result<Offers, Failed> {
@@ -438,7 +684,7 @@ impl Talk {
         let mut offers = Offers::default();
         // The first line is the server's name.
         for line in answer.lines.iter().skip(1) {
-            let mut words = line.split_whitespace();
+            let mut words = line.split(|c: char| c.is_whitespace() || c == '=');
             match words
                 .next()
                 .unwrap_or_default()
@@ -452,14 +698,19 @@ impl Talk {
                         .and_then(|size| size.parse().ok())
                         .filter(|size| *size > 0);
                 }
+                "AUTH" => offers.auth.extend(
+                    words
+                        .filter(|word| !word.is_empty())
+                        .map(str::to_ascii_uppercase),
+                ),
                 _ => {}
             }
         }
         Ok(offers)
     }
 
-    /// Goes on encrypted.
-    async fn encrypt(mut self, host: &str) -> Result<Self, Failed> {
+    /// Goes on encrypted, checking the certificate as `check` says.
+    async fn encrypt(mut self, host: &str, check: &Check) -> Result<Self, Failed> {
         let answer = self.ask("STARTTLS").await?;
         if !answer.is_yes() {
             return Err(answer.refusal());
@@ -468,10 +719,39 @@ impl Talk {
         if !self.0.buffer().is_empty() {
             return Err(io::Error::other("more came before encryption began").into());
         }
-        let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
-        let connector = TlsConnector::from(Arc::new(tls_config()?));
-        let stream = within(CONNECT, connector.connect(name, self.0.into_inner())).await?;
+        let stream = tls_connect(host, check, self.0.into_inner()).await?;
         Ok(Self(BufReader::new(Box::new(stream))))
+    }
+
+    /// Signs in to a relay, with the first way it offers that Accordion
+    /// knows.
+    async fn sign_in(&mut self, offers: &Offers, user: &str, password: &str) -> Result<(), Failed> {
+        let answer = if offers.auth.iter().any(|way| way == "PLAIN") {
+            let both = Base64::encode_string(format!("\0{user}\0{password}").as_bytes());
+            self.ask(&format!("AUTH PLAIN {both}")).await?
+        } else if offers.auth.iter().any(|way| way == "LOGIN") {
+            let asked = self.ask("AUTH LOGIN").await?;
+            if asked.code != 334 {
+                return Err(signed_out(&asked));
+            }
+            let asked = self.ask(&Base64::encode_string(user.as_bytes())).await?;
+            if asked.code != 334 {
+                return Err(signed_out(&asked));
+            }
+            self.ask(&Base64::encode_string(password.as_bytes()))
+                .await?
+        } else {
+            return Err(Failed::Said {
+                later: true,
+                said: "The relay doesn't offer a way to sign in that Accordion knows (PLAIN or \
+                       LOGIN)."
+                    .to_owned(),
+            });
+        };
+        match answer.code {
+            235 => Ok(()),
+            _ => Err(signed_out(&answer)),
+        }
     }
 
     async fn ask(&mut self, line: &str) -> io::Result<Answer> {
@@ -531,6 +811,27 @@ impl Talk {
     }
 }
 
+/// Why a relay didn't let Accordion sign in.
+fn signed_out(answer: &Answer) -> Failed {
+    Failed::Said {
+        later: true,
+        said: format!(
+            "The relay didn't accept the username and password. It said: {}",
+            answer.said()
+        ),
+    }
+}
+
+async fn tls_connect<S: AsyncRead + AsyncWrite + Unpin>(
+    host: &str,
+    check: &Check,
+    stream: S,
+) -> io::Result<tokio_rustls::client::TlsStream<S>> {
+    let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
+    let connector = TlsConnector::from(Arc::new(tls::config(check)?));
+    within(CONNECT, connector.connect(name, stream)).await
+}
+
 /// A message as it goes over the connection. A line with only a dot ends
 /// it, so a line that starts with one gets another, which the server takes
 /// off.
@@ -550,66 +851,6 @@ async fn within<T>(limit: Duration, work: impl Future<Output = io::Result<T>>) -
     timeout(limit, work)
         .await
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
-}
-
-/// rustls's *ring* provider, which newer versions of it call deprecated.
-/// The gateway's code says why Accordion keeps it for now.
-#[allow(deprecated)]
-fn provider() -> CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
-fn tls_config() -> io::Result<ClientConfig> {
-    let provider = Arc::new(provider());
-    Ok(ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(io::Error::other)?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
-        .with_no_client_auth())
-}
-
-/// Takes any certificate, for the reason at the top of this file. Keeping
-/// to ones that pass, for domains that ask for it (MTA-STS and DANE), comes
-/// with the relay.
-#[derive(Debug)]
-struct AnyCertificate(Arc<CryptoProvider>);
-
-impl ServerCertVerifier for AnyCertificate {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        let algorithms = &self.0.signature_verification_algorithms;
-        rustls::crypto::verify_tls12_signature(message, cert, signature, algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        let algorithms = &self.0.signature_verification_algorithms;
-        rustls::crypto::verify_tls13_signature(message, cert, signature, algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
 }
 
 #[cfg(test)]
@@ -662,6 +903,8 @@ mod tests {
             Reason::Unreachable,
             Reason::TooLarge(25_000_000),
             Reason::Said("550 5.1.1 No such user: lee".into()),
+            Reason::Insecure,
+            Reason::Relay("The relay didn't accept the username and password.".into()),
         ] {
             assert_eq!(Reason::parse(&reason.keep()), reason);
         }

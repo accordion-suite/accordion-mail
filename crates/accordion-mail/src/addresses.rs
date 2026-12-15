@@ -29,7 +29,13 @@ const UNNAMED: &str = "accordion.local";
 
 /// Names other servers expect to reach whoever runs the mail at, or that
 /// messages from Accordion itself have, so nobody gets them.
-const RESERVED: [&str; 4] = ["abuse", "mailer-daemon", "postmaster", "security"];
+const RESERVED: [&str; 5] = [
+    "abuse",
+    "dmarc-reports",
+    "mailer-daemon",
+    "postmaster",
+    "security",
+];
 
 /// The longest name before the @, as SMTP has it.
 const MAX_NAME: usize = 64;
@@ -591,6 +597,7 @@ mod tests {
             "sam@lee",
             "s\u{e5}m",
             "postmaster",
+            "dmarc-reports",
             "sam+news",
         ] {
             assert!(check_name(name).is_err(), "{name}");

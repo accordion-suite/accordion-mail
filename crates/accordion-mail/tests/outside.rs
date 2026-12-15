@@ -10,9 +10,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use accordion_core::events::Action;
+use accordion_module::internet::{Dane, LookupError, Tlsa};
 use accordion_types::Role;
 use axum::http::StatusCode;
-use common::world::{Got, HERE, Post, Tls, World};
+use common::world::{Cert, Got, HERE, Post, Tls, World, authority};
 use common::{Server, person, start, start_in};
 use mail_auth::dkim::DomainKey;
 use mail_auth::dns::cache::{DnsCache, NoCache, ResolverCache};
@@ -154,6 +155,19 @@ async fn after(server: &mut Server, days: u32) {
     server.start_mail().await;
 }
 
+/// Waits until what's waiting has been tried `times` times.
+async fn tried(server: &Server, times: i64) {
+    for _ in 0..200 {
+        let most = count(server, "SELECT coalesce(max(tries), 0) FROM mail_outside").await;
+        if most >= times {
+            assert_eq!(most, times);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("it was never tried {times} times");
+}
+
 async fn count(server: &Server, sql: &'static str) -> i64 {
     server
         .services
@@ -292,7 +306,7 @@ async fn a_domain_is_set_up_and_taken_out_again() {
         added,
         json!({
             "name": "example.com", "on": false, "main": false,
-            "last_sent_at": null, "waiting": 0,
+            "last_sent_at": null, "waiting": 0, "relay": null,
         })
     );
     let (status, _) = server.api(&alex, "POST", "/domains", Some(name)).await;
@@ -447,7 +461,7 @@ async fn a_domain_elsewhere_is_set_up_by_hand() {
     let (status, _) = server
         .api(&alex, "POST", "/domains/other.example/records", None)
         .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(status, StatusCode::CONFLICT);
     for record in opened["records"].as_array().unwrap() {
         world.set_texts(
             record["name"].as_str().unwrap(),
@@ -813,7 +827,7 @@ async fn says_how_this_server_looks_and_tests_sending() {
     let answer = ok(&server, &alex, "POST", path, test("lee@gmail.com")).await;
     assert_eq!(
         answer,
-        json!({ "taken": true, "service": "Google", "later": false })
+        json!({ "taken": true, "service": "Google", "later": false, "relayed": false })
     );
     let got = gmail.took(1).await.remove(0);
     assert_eq!(got.from, "alex@example.com");
@@ -824,7 +838,7 @@ async fn says_how_this_server_looks_and_tests_sending() {
         answer,
         json!({
             "taken": false, "service": "Google", "why": "said",
-            "said": "550 5.7.1 Blocked", "later": false,
+            "said": "550 5.7.1 Blocked", "later": false, "relayed": false,
         })
     );
     for wrong in ["", "lee", "sam@example.com"] {
@@ -905,4 +919,472 @@ async fn needs_a_server_name_first() {
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+// Relays.
+
+/// Checks that a stand-in relay never got a password, right or wrong.
+fn never_signed_in(post: &Post) {
+    assert!(post.got.lock().unwrap().is_empty());
+    assert!(
+        !post.heard_auth.load(Ordering::SeqCst),
+        "the password went in the clear"
+    );
+}
+
+const RELAY: &str = "mail.relay.example";
+const RELAY_AT: &str = "203.0.113.30";
+
+/// A relay with a certificate an authority vouches for, that asks for a
+/// password.
+async fn relay(world: &World) -> Arc<Post> {
+    let post = Post {
+        cert: Cert::Valid(RELAY.into()),
+        auth: Some(("example.com", "secret")),
+        ..Post::default()
+    };
+    world.serve(RELAY, RELAY_AT, post).await
+}
+
+fn relay_settings(password: &str, everything: bool) -> Option<Value> {
+    Some(json!({
+        "service": null, "host": RELAY, "port": 587, "username": "example.com",
+        "password": password, "everything": everything, "spf": "include:spf.relay.example",
+    }))
+}
+
+#[tokio::test]
+async fn a_relay_takes_what_a_server_turns_away() {
+    let (world, gmail) = world().await;
+    let relay = relay(&world).await;
+    // One that can't show it's who it says gets no password, and nor does
+    // one without encryption.
+    let pretender = world
+        .serve("bad.relay.example", "203.0.113.31", Post::default())
+        .await;
+    let plain = Post {
+        tls: Tls::None,
+        auth: Some(("example.com", "secret")),
+        ..Post::default()
+    };
+    let plain = world
+        .serve("plain.relay.example", "203.0.113.32", plain)
+        .await;
+    let server = start_in(&world).await;
+    let alex = server.sign_in(server.alex).await;
+    set_up(&server, &alex).await;
+    let path = "/domains/example.com/relay";
+    let empty = ok(&server, &alex, "GET", path, None).await;
+    assert_eq!(empty["relay"], Value::Null);
+    assert_eq!(empty["services"][0]["name"], "SMTP2GO");
+
+    let (status, answer) = server
+        .api(&alex, "PUT", path, relay_settings("wrong", false))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(
+        answer["error"]
+            .as_str()
+            .unwrap()
+            .contains("username and password")
+    );
+    let mut pretending = relay_settings("secret", false).unwrap();
+    pretending["host"] = json!("bad.relay.example");
+    let (status, answer) = server.api(&alex, "PUT", path, Some(pretending)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(
+        answer["error"].as_str().unwrap().contains("isn't valid"),
+        "{answer}"
+    );
+    assert!(pretender.got.lock().unwrap().is_empty());
+    let mut unencrypted = relay_settings("secret", false).unwrap();
+    unencrypted["host"] = json!("plain.relay.example");
+    let (status, answer) = server.api(&alex, "PUT", path, Some(unencrypted)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(
+        answer["error"].as_str().unwrap().contains("doesn't offer"),
+        "{answer}"
+    );
+    never_signed_in(&plain);
+    let saved = ok(&server, &alex, "PUT", path, relay_settings("secret", false)).await;
+    assert_eq!(saved["relay"]["name"], RELAY);
+    assert_eq!(saved["relay"].get("password"), None);
+
+    // Its SPF term goes in beside this server.
+    ok(&server, &alex, "POST", "/domains/example.com/records", None).await;
+    let spf = world.texts_at("example.com")[1].clone();
+    assert_eq!(
+        spf,
+        "v=spf1 include:spf.relay.example a:mail.home.example.com include:_spf.google.com ~all"
+    );
+
+    gmail.answer_to(|to| match to {
+        "lee@gmail.com" => "550 5.7.1 [198.51.100.20] Client host blocked using Spamhaus",
+        "nobody@gmail.com" => "550 5.1.1 The email account does not exist",
+        _ => "250 OK",
+    });
+    let to = ["lee@gmail.com", "nobody@gmail.com", "kim@gmail.com"];
+    let first = sent(&server, &alex, letter(&to, &[], "Hello")).await;
+    let got = relay.took(1).await.remove(0);
+    // Only the address Gmail turned away went through the relay.
+    assert_eq!(got.to, ["lee@gmail.com"]);
+    assert!(got.encrypted);
+    assert_eq!(
+        got.signed_in,
+        Some(("example.com".to_owned(), "secret".to_owned()))
+    );
+    assert!(passes(&world, &got, &got.message).await.0);
+    assert_eq!(gmail.took(1).await[0].to, ["kim@gmail.com"]);
+    let routes = ok(&server, &alex, "GET", path, None).await["routes"].clone();
+    assert_eq!(routes[0]["destination"], "gmail.com");
+    assert!(routes[0]["said"].as_str().unwrap().contains("Spamhaus"));
+    // The address that doesn't exist came back as a message, not through
+    // the relay.
+    undelivered(&server, &alex, &first, true).await;
+    assert!(newest(&server, &alex, 1).await.contains("nobody@gmail.com"));
+
+    // Gmail's mail goes through the relay for now, without trying Gmail.
+    let reached = world.connections().len();
+    sent(&server, &alex, letter(&["kim@gmail.com"], &[], "Again")).await;
+    assert_eq!(relay.took(2).await[1].to, ["kim@gmail.com"]);
+    let gmail_at: IpAddr = GMAIL_AT.parse().unwrap();
+    assert!(!world.connections()[reached..].contains(&gmail_at));
+
+    // Taking the relay away goes back to Gmail, and its term comes out.
+    let route = format!("{path}/routes/gmail.com");
+    ok(&server, &alex, "DELETE", &route, None).await;
+    ok(&server, &alex, "DELETE", path, None).await;
+    ok(&server, &alex, "POST", "/domains/example.com/records", None).await;
+    assert_eq!(
+        world.texts_at("example.com")[1],
+        "v=spf1 a:mail.home.example.com include:_spf.google.com ~all"
+    );
+    let changes: Vec<String> = server
+        .services
+        .events
+        .admin_log(None, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.action == Action::MailChanged)
+        .map(|event| event.details["change"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(changes[..3], ["records", "relay_removed", "records"]);
+    assert!(changes.contains(&"relay".to_owned()));
+}
+
+#[tokio::test]
+async fn mail_waits_while_the_relay_refuses_the_password() {
+    let (world, gmail) = world().await;
+    let relay = relay(&world).await;
+    let server = start_in(&world).await;
+    let alex = server.sign_in(server.alex).await;
+    set_up(&server, &alex).await;
+    let path = "/domains/example.com/relay";
+    ok(&server, &alex, "PUT", path, relay_settings("secret", true)).await;
+    // For everything, so Gmail never hears from this server.
+    sent(&server, &alex, letter(&["lee@gmail.com"], &[], "One")).await;
+    assert_eq!(relay.took(1).await[0].to, ["lee@gmail.com"]);
+    assert!(gmail.got.lock().unwrap().is_empty());
+
+    // Someone changed the password at the relay.
+    server
+        .services
+        .db
+        .write(|tx| tx.execute("UPDATE mail_relays SET password = 'old'", []))
+        .await
+        .map_err(|err: accordion_core::db::rusqlite::Error| err)
+        .unwrap();
+    let second = sent(&server, &alex, letter(&["lee@gmail.com"], &[], "Two")).await;
+    let waiting = undelivered(&server, &alex, &second, false).await;
+    assert_eq!(waiting[0]["why"], "relay");
+    let domains = ok(&server, &alex, "GET", "/domains", None).await;
+    let problem = domains["domains"][0]["relay"]["problem"].as_str().unwrap();
+    assert!(problem.contains("username and password"), "{problem}");
+    // Leaving the password out keeps the one there is, which still fails.
+    let mut same = relay_settings("", true).unwrap();
+    same["password"] = Value::Null;
+    let (status, _) = server.api(&alex, "PUT", path, Some(same)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    ok(&server, &alex, "PUT", path, relay_settings("secret", true)).await;
+    let mut server = server;
+    after(&mut server, 0).await;
+    undelivered(&server, &alex, &second, true).await;
+    assert_eq!(relay.took(2).await.len(), 2);
+    let domains = ok(&server, &alex, "GET", "/domains", None).await;
+    assert_eq!(domains["domains"][0]["relay"]["problem"], Value::Null);
+}
+
+// Domains that ask for checked encryption.
+
+const POLICY_AT: &str = "https://mta-sts.strict.example/.well-known/mta-sts.txt";
+
+fn policy(mode: &str, servers: &[&str]) -> String {
+    let mx: String = servers
+        .iter()
+        .map(|host| format!("mx: {host}\r\n"))
+        .collect();
+    format!("version: STSv1\r\nmode: {mode}\r\n{mx}max_age: 86400\r\n")
+}
+
+#[tokio::test]
+async fn keeps_to_a_domains_mta_sts_policy() {
+    let (world, _) = world().await;
+    world.mail_goes(
+        "strict.example",
+        &[(10, "mx1.strict.example"), (20, "mx2.strict.example")],
+    );
+    // The first has a certificate nobody vouches for, as many do.
+    let first = world
+        .serve("mx1.strict.example", "203.0.113.40", Post::default())
+        .await;
+    let second = Post {
+        cert: Cert::Valid("mx2.strict.example".into()),
+        ..Post::default()
+    };
+    let second = world
+        .serve("mx2.strict.example", "203.0.113.41", second)
+        .await;
+    world.set_texts("_mta-sts.strict.example", &["v=STSv1; id=1"]);
+    let both = policy("enforce", &["mx1.strict.example", "*.strict.example"]);
+    world.put_policy(POLICY_AT, Some("text/plain; charset=utf-8"), &both);
+    let mut server = start_in(&world).await;
+    let alex = server.sign_in(server.alex).await;
+    set_up(&server, &alex).await;
+
+    let to = ["kim@strict.example"];
+    let message = sent(&server, &alex, letter(&to, &[], "One")).await;
+    undelivered(&server, &alex, &message, true).await;
+    assert!(second.took(1).await[0].encrypted);
+    assert!(first.got.lock().unwrap().is_empty());
+    assert_eq!(world.fetched(), [POLICY_AT]);
+
+    // Now only the first counts, whose certificate doesn't pass, so mail
+    // waits rather than go where the policy doesn't say.
+    world.set_texts("_mta-sts.strict.example", &["v=STSv1; id=2"]);
+    world.put_policy(
+        POLICY_AT,
+        Some("text/plain"),
+        &policy("enforce", &["mx1.strict.example"]),
+    );
+    let reached = world.connections().len();
+    let waiting = sent(&server, &alex, letter(&to, &[], "Two")).await;
+    assert_eq!(
+        undelivered(&server, &alex, &waiting, false).await[0]["why"],
+        "insecure"
+    );
+    let second_at: IpAddr = "203.0.113.41".parse().unwrap();
+    assert!(!world.connections()[reached..].contains(&second_at));
+    assert!(first.got.lock().unwrap().is_empty());
+
+    // Someone in between hides the policy's record. The one that's kept
+    // still counts, and isn't fetched again.
+    world.set_texts("_mta-sts.strict.example", &[]);
+    world.put_policy(POLICY_AT, Some("text/plain"), &policy("none", &[]));
+    tried(&server, 1).await;
+    after(&mut server, 0).await;
+    tried(&server, 2).await;
+    assert_eq!(
+        undelivered(&server, &alex, &waiting, false).await[0]["why"],
+        "insecure"
+    );
+    assert_eq!(world.fetched().len(), 2);
+
+    // The domain only wants to hear what fails: mail goes as usual.
+    world.set_texts("_mta-sts.strict.example", &["v=STSv1; id=3"]);
+    world.put_policy(
+        POLICY_AT,
+        Some("text/plain"),
+        &policy("testing", &["mx1.strict.example"]),
+    );
+    after(&mut server, 0).await;
+    undelivered(&server, &alex, &waiting, true).await;
+    assert_eq!(first.took(1).await[0].to, to);
+
+    // After four days, the sender hears why.
+    world.set_texts("_mta-sts.strict.example", &["v=STSv1; id=4"]);
+    world.put_policy(
+        POLICY_AT,
+        Some("text/plain"),
+        &policy("enforce", &["mx1.strict.example"]),
+    );
+    let late = sent(&server, &alex, letter(&to, &[], "Three")).await;
+    undelivered(&server, &alex, &late, false).await;
+    after(&mut server, 5).await;
+    undelivered(&server, &alex, &late, true).await;
+    let returned = newest(&server, &alex, 1).await;
+    assert!(returned.contains("only over encryption"), "{returned}");
+
+    // A policy that isn't plain text is no policy, where none was kept. A
+    // kept one still counts until it runs out.
+    world.set_texts("_mta-sts.strict.example", &["v=STSv1; id=5"]);
+    world.put_policy(
+        POLICY_AT,
+        Some("text/html"),
+        &policy("enforce", &["none.example"]),
+    );
+    let kept = sent(&server, &alex, letter(&to, &[], "Four")).await;
+    assert_eq!(
+        undelivered(&server, &alex, &kept, false).await[0]["why"],
+        "insecure"
+    );
+    world.mail_goes("loose.example", &[(10, "mx1.strict.example")]);
+    world.set_texts("_mta-sts.loose.example", &["v=STSv1; id=1"]);
+    world.put_policy(
+        "https://mta-sts.loose.example/.well-known/mta-sts.txt",
+        Some("text/html"),
+        &policy("enforce", &["none.example"]),
+    );
+    sent(&server, &alex, letter(&["kim@loose.example"], &[], "Five")).await;
+    assert_eq!(first.took(2).await[1].to, ["kim@loose.example"]);
+}
+
+/// A TLSA record naming `post`'s certificate's key by its SHA-256 (3 1 1).
+fn names_key(post: &Post) -> Tlsa {
+    let (chain, _) = post.chain();
+    let (_, parsed) = x509_parser::parse_x509_certificate(&chain[0]).unwrap();
+    let key = parsed.tbs_certificate.subject_pki.raw;
+    Tlsa {
+        usage: 3,
+        selector: 1,
+        matching: 1,
+        data: ring::digest::digest(&ring::digest::SHA256, key)
+            .as_ref()
+            .to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn keeps_to_signed_tlsa_records() {
+    let (world, _) = world().await;
+    world.mail_goes("signed.example", &[(10, "mx.signed.example")]);
+    // DANE names a certificate nobody else vouches for, which is enough.
+    let signed = world
+        .serve("mx.signed.example", "203.0.113.50", Post::default())
+        .await;
+    world.set_dane(
+        "mx.signed.example",
+        Ok(Dane::Records(vec![names_key(&signed)])),
+    );
+    // A policy that says otherwise counts for less than signed records.
+    world.set_texts("_mta-sts.signed.example", &["v=STSv1; id=1"]);
+    world.put_policy(
+        "https://mta-sts.signed.example/.well-known/mta-sts.txt",
+        Some("text/plain"),
+        &policy("enforce", &["nothing.example"]),
+    );
+    let mut server = start_in(&world).await;
+    let alex = server.sign_in(server.alex).await;
+    set_up(&server, &alex).await;
+    let to = ["kim@signed.example"];
+    let message = sent(&server, &alex, letter(&to, &[], "One")).await;
+    undelivered(&server, &alex, &message, true).await;
+    assert!(signed.took(1).await[0].encrypted);
+
+    // A certificate the records don't name, a lookup whose signature didn't
+    // check out, and a server without encryption all keep mail waiting.
+    let other = Post {
+        cert: Cert::Valid("mx.signed.example".into()),
+        ..Post::default()
+    };
+    world.set_dane(
+        "mx.signed.example",
+        Ok(Dane::Records(vec![names_key(&other)])),
+    );
+    let waiting = sent(&server, &alex, letter(&to, &[], "Two")).await;
+    assert_eq!(
+        undelivered(&server, &alex, &waiting, false).await[0]["why"],
+        "insecure"
+    );
+    tried(&server, 1).await;
+    world.set_dane(
+        "mx.signed.example",
+        Err(LookupError::Failed("bogus".into())),
+    );
+    after(&mut server, 0).await;
+    tried(&server, 2).await;
+    assert_eq!(
+        undelivered(&server, &alex, &waiting, false).await[0]["why"],
+        "insecure"
+    );
+    world.mail_goes("plain.example", &[(10, "mx.plain.example")]);
+    let plain = Post {
+        tls: Tls::None,
+        ..Post::default()
+    };
+    let plain = world.serve("mx.plain.example", "203.0.113.51", plain).await;
+    world.set_dane(
+        "mx.plain.example",
+        Ok(Dane::Records(vec![names_key(&signed)])),
+    );
+    let unencrypted = sent(&server, &alex, letter(&["kim@plain.example"], &[], "Three")).await;
+    assert_eq!(
+        undelivered(&server, &alex, &unencrypted, false).await[0]["why"],
+        "insecure"
+    );
+    assert!(plain.got.lock().unwrap().is_empty());
+    // Records SMTP can't use still mean the server has encryption, of any
+    // kind.
+    let pkix = Tlsa {
+        usage: 1,
+        ..names_key(&signed)
+    };
+    world.set_dane("mx.signed.example", Ok(Dane::Records(vec![pkix.clone()])));
+    world.set_dane("mx.plain.example", Ok(Dane::Records(vec![pkix])));
+    after(&mut server, 0).await;
+    undelivered(&server, &alex, &waiting, true).await;
+    assert_eq!(signed.took(2).await.len(), 2);
+    tried(&server, 2).await;
+    assert_eq!(
+        undelivered(&server, &alex, &unencrypted, false).await[0]["why"],
+        "insecure"
+    );
+    assert!(plain.got.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn trusts_the_authority_signed_records_name() {
+    let (world, _) = world().await;
+    world.mail_goes("ta.example", &[(10, "mx.ta.example")]);
+    world.mail_goes("misnamed.example", &[(10, "mx.misnamed.example")]);
+    let named = Post {
+        cert: Cert::Valid("mx.ta.example".into()),
+        ..Post::default()
+    };
+    let named = world.serve("mx.ta.example", "203.0.113.60", named).await;
+    // Signed by the same authority, for another name.
+    let misnamed = Post {
+        cert: Cert::Valid("mx.ta.example".into()),
+        ..Post::default()
+    };
+    let misnamed = world
+        .serve("mx.misnamed.example", "203.0.113.61", misnamed)
+        .await;
+    let authority = Tlsa {
+        usage: 2,
+        selector: 0,
+        matching: 1,
+        data: ring::digest::digest(&ring::digest::SHA256, &authority().der)
+            .as_ref()
+            .to_vec(),
+    };
+    world.set_dane("mx.ta.example", Ok(Dane::Records(vec![authority.clone()])));
+    world.set_dane("mx.misnamed.example", Ok(Dane::Records(vec![authority])));
+    let server = start_in(&world).await;
+    let alex = server.sign_in(server.alex).await;
+    set_up(&server, &alex).await;
+    let good = sent(&server, &alex, letter(&["kim@ta.example"], &[], "One")).await;
+    undelivered(&server, &alex, &good, true).await;
+    assert!(named.took(1).await[0].encrypted);
+    let bad = sent(
+        &server,
+        &alex,
+        letter(&["kim@misnamed.example"], &[], "Two"),
+    )
+    .await;
+    assert_eq!(
+        undelivered(&server, &alex, &bad, false).await[0]["why"],
+        "insecure"
+    );
+    assert!(misnamed.got.lock().unwrap().is_empty());
 }

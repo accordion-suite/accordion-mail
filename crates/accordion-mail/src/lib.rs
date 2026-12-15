@@ -22,6 +22,8 @@ mod outside;
 mod pictures;
 mod queue;
 mod reader;
+mod relay;
+mod reports;
 mod search;
 pub mod show;
 mod sign;
@@ -29,7 +31,9 @@ mod smtp;
 mod smtp_in;
 mod spam;
 mod store;
+mod sts;
 mod threads;
+mod tls;
 mod words;
 
 use std::ffi::{OsStr, OsString};
@@ -43,6 +47,7 @@ pub use drafts::{Answers, Draft, How};
 pub use queue::{Undelivered, Waits};
 pub use search::{Found, Wanted, Who};
 pub use store::{Error, Flag, Mailbox, Message, New, READ_TRIES, Reading, Role, Store};
+pub use tls::trust_for_tests;
 
 /// The name Mail's migrations are recorded under, and what it keeps in
 /// storage.
@@ -61,12 +66,16 @@ static MIGRATIONS: &[Migration] = &[
     incoming::MIGRATION,
     spam::MIGRATION,
     pictures::MIGRATION,
+    sts::MIGRATION,
+    relay::MIGRATION,
+    reports::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.
 pub const COMMANDS: &[&str] = &[
     message::COMMAND,
     message::PART_COMMAND,
+    reports::COMMAND,
     show::COMMAND,
     show::QUOTE_COMMAND,
     smtp_in::COMMAND,
@@ -74,12 +83,13 @@ pub const COMMANDS: &[&str] = &[
 ];
 
 /// Answers the commands the server's program runs in the sandbox for Mail:
-/// reading a message and its words, showing or quoting it, and taking a
-/// file out of it. Returns the exit code, or `None` if `command` isn't one of Mail's.
+/// reading a message and its words, showing or quoting it, taking a file
+/// out of it, and reading the reports in it. Returns the exit code, or `None` if `command` isn't one of Mail's.
 pub fn answer(command: &OsStr, args: impl Iterator<Item = OsString>) -> Option<i32> {
     match command.to_str()? {
         message::COMMAND => Some(message::main()),
         message::PART_COMMAND => Some(message::part_main(args)),
+        reports::COMMAND => Some(reports::main()),
         show::COMMAND => Some(show::main(args)),
         show::QUOTE_COMMAND => Some(show::quote_main(args)),
         smtp_in::COMMAND => Some(smtp_in::main()),
@@ -98,12 +108,6 @@ impl Module for Mail {
 
     fn name(&self) -> &'static str {
         "Mail"
-    }
-
-    /// Until mail can come from outside, it only goes between people on the
-    /// server, so it waits for an admin to turn it on.
-    fn starts_on(&self) -> bool {
-        false
     }
 
     /// Everyone's mail. Before Mail was first turned on, its tables don't

@@ -1002,3 +1002,138 @@ async fn mail_read_and_kept_for_a_week_is_learned_as_good() {
     }
     panic!("the kept message was never learned");
 }
+
+/// A DMARC report about example.com, as Google sends one: mail from this
+/// server that passed, and some from elsewhere that didn't.
+fn report_message(id: &str) -> String {
+    use std::io::Write;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let row = |source: &str, count: u32, result: &str| {
+        format!(
+            "<record><row><source_ip>{source}</source_ip><count>{count}</count>\
+             <policy_evaluated><disposition>none</disposition><dkim>{result}</dkim>\
+             <spf>{result}</spf></policy_evaluated></row>\
+             <identifiers><header_from>example.com</header_from></identifiers></record>"
+        )
+    };
+    let xml = format!(
+        "<?xml version=\"1.0\"?><feedback><report_metadata><org_name>example.org</org_name>\
+         <report_id>{id}</report_id><date_range><begin>{}</begin><end>{now}</end></date_range>\
+         </report_metadata><policy_published><domain>example.com</domain><p>none</p>\
+         </policy_published>{}{}</feedback>",
+        now - 86_400,
+        row(HERE, 12, "pass"),
+        row("203.0.113.66", 3, "fail"),
+    );
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(xml.as_bytes()).unwrap();
+    let file = Base64::encode_string(&gzip.finish().unwrap());
+    format!(
+        "From: DMARC <dmarc@example.org>\r\nTo: dmarc-reports@example.com\r\n\
+         Subject: Report domain: example.com Submitter: example.org Report-ID: {id}\r\n\
+         Date: Mon, 14 Dec 2026 10:00:00 +0800\r\nMessage-ID: <{id}@example.org>\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\nThis is a DMARC aggregate report.\r\n\
+         --b\r\nContent-Type: application/gzip; name=\"report.xml.gz\"\r\n\
+         Content-Disposition: attachment; filename=\"report.xml.gz\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{file}\r\n--b--\r\n"
+    )
+}
+
+#[tokio::test]
+async fn reports_about_the_domain_are_read_and_summed_up() {
+    let (world, server, bearer, org) = set_up().await;
+    let policy = "_dmarc.example.com";
+    assert_eq!(world.texts_at(policy), ["v=DMARC1; p=none"]);
+    // They're asked for once the domain's mail comes here.
+    ok(
+        &server,
+        &bearer,
+        "POST",
+        "/domains/example.com/receiving",
+        None,
+    )
+    .await;
+    assert_eq!(
+        world.texts_at(policy),
+        ["v=DMARC1; p=none; rua=mailto:dmarc-reports@example.com"]
+    );
+    let path = "/domains/example.com/reports";
+    let none = ok(&server, &bearer, "GET", path, None).await;
+    assert_eq!(
+        (&none["reports"], &none["receiving"], &none["address"]),
+        (&json!(0), &json!(true), &json!("dmarc-reports@example.com"))
+    );
+
+    let mut client = Client::connect(&world, ORG).await;
+    client.say("EHLO mx.example.org").await;
+    let to = ["dmarc-reports@example.com"];
+    for _ in 0..2 {
+        // Sent again, it counts once.
+        let said = client
+            .send("dmarc@example.org", &to, &org.signed(&report_message("r1")))
+            .await;
+        assert!(said.iter().all(|line| line.starts_with('2')), "{said:?}");
+    }
+    // One from somewhere that fails the checks is taken and dropped.
+    let mut stranger = Client::connect(&world, STRANGER).await;
+    stranger.say("EHLO pretender.example").await;
+    let said = stranger
+        .send("dmarc@example.org", &to, &report_message("r2"))
+        .await;
+    assert!(said.last().unwrap().starts_with("250 "), "{said:?}");
+
+    let summed = ok(&server, &bearer, "GET", path, None).await;
+    assert_eq!(summed["reports"], 1);
+    assert_eq!(summed["reporters"], json!(["example.org"]));
+    assert_eq!(
+        (&summed["messages"], &summed["failed"]),
+        (&json!(15), &json!(3))
+    );
+    assert_eq!(summed["here"], HERE);
+    // Mail from elsewhere that failed comes first.
+    assert_eq!(
+        summed["sources"],
+        json!([
+            { "address": "203.0.113.66", "messages": 3, "passed": 0, "reporters": ["example.org"] },
+            { "address": HERE, "messages": 12, "passed": 12, "reporters": ["example.org"] },
+        ])
+    );
+    // Nobody's Inbox has them.
+    let inbox = ok(&server, &bearer, "GET", "/conversations?in=inbox", None).await;
+    assert_eq!(inbox["conversations"], json!([]));
+    // And nobody can have the address.
+    let people = ok(
+        &server,
+        &bearer,
+        "GET",
+        "/domains/example.com/addresses",
+        None,
+    )
+    .await;
+    let mut taken = people.clone();
+    taken["people"][0]["name"] = json!("dmarc-reports");
+    let (status, _) = server
+        .api(
+            &bearer,
+            "PUT",
+            "/domains/example.com/addresses",
+            Some(taken),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Once the mail goes elsewhere again, so do the reports.
+    ok(
+        &server,
+        &bearer,
+        "DELETE",
+        "/domains/example.com/receiving",
+        None,
+    )
+    .await;
+    assert_eq!(world.texts_at(policy), ["v=DMARC1; p=none"]);
+}

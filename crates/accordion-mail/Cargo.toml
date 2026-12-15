@@ -20,6 +20,8 @@ axum = { version = "0.8.9", features = ["ws"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
 # The tree scraper parses HTML into.
 ego-tree = "0.11.1"
+# Unpacks reports about a domain's mail, as core does Takeout's parts.
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 getrandom = { version = "0.4.3", features = ["sys_rng"] }
 # Names in other scripts, as DNS has them.
 idna = "1.1.0"
@@ -31,10 +33,15 @@ mail-auth = { version = "0.17.2", default-features = false, features = ["dns-hic
 mail-builder = { version = "2.0.1", default-features = false }
 # Every character set mail comes in, such as Japanese and Chinese ones.
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
+# Reads those reports.
+quick-xml = "0.42.0"
 ring = "0.17.14"
 # Makes the keys messages are signed with, which ring can't. ring signs.
 rsa = { version = "0.10.0", default-features = false, features = ["encoding", "getrandom"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# Checks a relay's certificate, and those of domains that ask for it, with
+# the computer's own authorities, as the server's other connections do.
+rustls-platform-verifier = "0.7.1"
 # Reads a message's HTML as browsers do.
 scraper = { version = "0.29.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -45,6 +52,9 @@ tokio = { version = "1.53.3", features = ["io-util", "macros", "net", "rt", "syn
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 tracing = "0.1.44"
 uuid = "1.29.3"
+# Reads the key in a certificate, which TLSA records can name (DANE).
+x509-parser = "0.18.1"
+zip = { version = "9.2.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 # Certificates for the stand-in mail servers.

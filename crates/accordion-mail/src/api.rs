@@ -9,6 +9,8 @@ mod bell;
 mod domains;
 mod filter;
 mod receiving;
+mod relay;
+mod reports;
 mod writing;
 
 use std::collections::BTreeSet;
@@ -116,6 +118,8 @@ pub(crate) fn routes(state: MailState) -> Router {
         .merge(bell::routes())
         .merge(domains::routes())
         .merge(receiving::routes())
+        .merge(relay::routes())
+        .merge(reports::routes())
         .merge(filter::routes())
         .with_state(state)
 }
@@ -676,6 +680,8 @@ impl From<&Undelivered> for UndeliveredView {
             Waits::Problem => ("problem", None),
             Waits::Unreachable => ("unreachable", None),
             Waits::Said(said) => ("said", Some(said.clone())),
+            Waits::Insecure => ("insecure", None),
+            Waits::Relay => ("relay", None),
         };
         Self {
             to: one.to.clone(),

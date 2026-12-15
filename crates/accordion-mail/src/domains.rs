@@ -8,7 +8,11 @@
 //! - **DKIM,** at `{selector}._domainkey`, has the key that checks this
 //!   server's signatures.
 //! - **DMARC,** at `_dmarc`, says what to do with mail that fails both. One
-//!   that's there stays as it is.
+//!   that's there stays as it is, apart from where reports go: while the
+//!   domain's mail comes here, other servers send reports about it to
+//!   [`REPORTS`]`@` the domain ([`crate::reports`]).
+//!
+//! A domain with a relay may need it in its SPF record too.
 //!
 //! Where the server's DNS host has the domain, Accordion changes the
 //! records itself. Elsewhere, an admin copies them.
@@ -107,17 +111,24 @@ pub(crate) struct Domain {
     pub receiving_at: Option<String>,
     /// The MX records it had before, to put back.
     pub mail_servers_before: Vec<(u16, String)>,
+    /// What its SPF record needs for its relay, if anything.
+    pub relay_spf: Option<String>,
     made: Made,
 }
 
 /// The records Accordion made itself.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Made {
     /// The whole SPF record, rather than its part in one that was there.
     spf: bool,
     dmarc: bool,
+    /// The relay's term in the SPF record, which Accordion added.
+    relay: Option<String>,
 }
+
+/// Where other servers send reports about a domain's mail, at the domain.
+pub(crate) const REPORTS: &str = "dmarc-reports";
 
 /// `name` as DNS has it, such as `xn--caf-dma.example` for `café.example`,
 /// or `None` if it isn't a domain.
@@ -158,11 +169,13 @@ fn domain_from(row: &Row<'_>) -> rusqlite::Result<Domain> {
             .get::<_, Option<String>>(9)?
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default(),
+        relay_spf: row.get(10)?,
     })
 }
 
 const COLUMNS: &str = "name, turned_on, main, selector, private_key, public_key, made, \
-                       last_sent_at, receiving_at, mail_servers_before";
+                       last_sent_at, receiving_at, mail_servers_before, \
+                       (SELECT spf FROM mail_relays WHERE domain = name)";
 
 /// Every domain, the main one first.
 pub(crate) async fn all(db: &Database) -> Result<Vec<Domain>, Error> {
@@ -338,6 +351,9 @@ pub(crate) struct Record {
     /// Every TXT record the name should have, with this one.
     #[serde(skip)]
     all: Vec<String>,
+    /// Whether the relay's SPF term is new in it.
+    #[serde(skip)]
+    relay_added: bool,
 }
 
 /// How a domain's records are.
@@ -358,6 +374,8 @@ pub(crate) enum PlanError {
         "Accordion couldn't look up {0}. Check the server's internet connection, then try again."
     )]
     Lookup(String),
+    #[error("Accordion can't change this domain's records.")]
+    NotManaged,
     #[error("{0}")]
     Host(String),
 }
@@ -410,16 +428,20 @@ impl Domain {
             None => [served[0].clone(), served[1].clone(), served[2].clone()],
         };
         let [name, key_name, policy_name] = names;
+        let relay = self.relay_spf.as_deref();
+        let reports = self.reports_address();
         let mut records = vec![
-            spf(name, &at, sender)?,
+            spf(name, &at, sender, relay, self.made.relay.as_deref())?,
             dkim(key_name, &key, self.key.record()),
-            dmarc(policy_name, &policy),
+            dmarc(policy_name, &policy, &reports, self.receiving_at.is_some()),
         ];
         for (record, served) in records.iter_mut().zip(&served) {
             record.seen = match record.purpose {
                 // Someone may word it their own way, as long as it names
-                // this server.
-                Purpose::Spf => served.iter().any(|text| is_spf(text) && lets(text, sender)),
+                // this server and its relay.
+                Purpose::Spf => served.iter().any(|text| {
+                    is_spf(text) && lets(text, sender) && relay.is_none_or(|term| has(text, term))
+                }),
                 _ => served.contains(&record.value),
             };
         }
@@ -435,9 +457,9 @@ impl Domain {
     ) -> Result<(), PlanError> {
         let Records { records, managed } = self.records(internet, sender).await?;
         if !managed {
-            return Err(PlanError::Host(RecordsError::NotManaged.to_string()));
+            return Err(PlanError::NotManaged);
         }
-        let mut made = self.made;
+        let mut made = self.made.clone();
         for record in records {
             if record.needs == Needs::Nothing {
                 continue;
@@ -447,8 +469,16 @@ impl Domain {
                 .await
                 .map_err(|err| PlanError::Host(err.to_string()))?;
             match record.purpose {
-                Purpose::Spf => made.spf |= record.needs == Needs::New,
-                Purpose::Dmarc => made.dmarc = true,
+                Purpose::Spf => {
+                    made.spf |= record.needs == Needs::New;
+                    if record.relay_added {
+                        made.relay.clone_from(&self.relay_spf);
+                    } else if made.relay != self.relay_spf {
+                        // Taken out again, or there before Accordion.
+                        made.relay = None;
+                    }
+                }
+                Purpose::Dmarc => made.dmarc |= record.needs == Needs::New,
                 // Its name is only ever this server's.
                 Purpose::Dkim => {}
             }
@@ -479,10 +509,11 @@ impl Domain {
             self.send_mail_back(internet, sender).await?;
         }
         let before = internet.records(&self.name).await?;
+        let relay = self.made.relay.as_deref();
         let after: Vec<String> = before
             .iter()
             .filter_map(|text| match is_spf(text) {
-                true => without(text, sender, self.made.spf),
+                true => without(text, sender, relay, self.made.spf),
                 false => Some(text.clone()),
             })
             .collect();
@@ -494,11 +525,26 @@ impl Domain {
             internet.set_records(&key, Vec::new()).await?;
         }
         let policy = format!("_dmarc.{}", self.name);
-        // Someone may have changed it since.
-        if self.made.dmarc && internet.records(&policy).await? == [POLICY] {
-            internet.set_records(&policy, Vec::new()).await?;
+        let reports = self.reports_address();
+        let before = internet.records(&policy).await?;
+        let after: Vec<String> = before
+            .iter()
+            .map(|text| match is_dmarc(text) {
+                true => with_reports(text, &reports, false),
+                false => text.clone(),
+            })
+            // Someone may have changed it since.
+            .filter(|text| !(self.made.dmarc && text == POLICY))
+            .collect();
+        if after != before {
+            internet.set_records(&policy, after).await?;
         }
         Ok(())
+    }
+
+    /// Where other servers send reports about the domain's mail.
+    pub(crate) fn reports_address(&self) -> String {
+        format!("{REPORTS}@{}", self.name)
     }
 }
 
@@ -543,6 +589,18 @@ fn lets(spf: &str, sender: &str) -> bool {
     spf.split_whitespace().any(|term| is_term(term, sender))
 }
 
+/// Whether an SPF record has `term`, such as `include:spf.example.net`.
+fn has(spf: &str, term: &str) -> bool {
+    spf.split_whitespace().any(|there| same_term(there, term))
+}
+
+fn same_term(there: &str, term: &str) -> bool {
+    there
+        .strip_prefix('+')
+        .unwrap_or(there)
+        .eq_ignore_ascii_case(term)
+}
+
 fn is_term(term: &str, sender: &str) -> bool {
     let term = term.strip_prefix('+').unwrap_or(term);
     term.split_once(':').is_some_and(|(kind, host)| {
@@ -550,31 +608,54 @@ fn is_term(term: &str, sender: &str) -> bool {
     })
 }
 
-/// The domain's SPF record with this server in it. It goes first, so it
-/// counts however the rest ends.
-fn spf(name: String, records: &[String], sender: &str) -> Result<Record, PlanError> {
+/// The domain's SPF record with this server in it, and its relay if it
+/// needs one. They go first, so they count however the rest ends. A relay
+/// term Accordion added for an earlier relay comes out.
+fn spf(
+    name: String,
+    records: &[String],
+    sender: &str,
+    relay: Option<&str>,
+    made_relay: Option<&str>,
+) -> Result<Record, PlanError> {
     let mut found = records.iter().enumerate().filter(|(_, text)| is_spf(text));
     let first = found.next();
     if found.next().is_some() {
         return Err(PlanError::ManySpf(name));
     }
     let mut all = records.to_vec();
+    let mut relay_added = false;
     let (value, needs) = match first {
         None => {
-            let value = format!("v=spf1 a:{sender} ~all");
+            relay_added = relay.is_some();
+            let ours = [Some(format!("a:{sender}")), relay.map(str::to_owned)];
+            let ours: Vec<String> = ours.into_iter().flatten().collect();
+            let value = format!("v=spf1 {} ~all", ours.join(" "));
             all.push(value.clone());
             (value, Needs::New)
         }
-        Some((_, text)) if lets(text, sender) => (text.clone(), Needs::Nothing),
         Some((at, text)) => {
-            let rest = text
-                .split_whitespace()
-                .skip(1)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let value = format!("v=spf1 a:{sender} {rest}").trim_end().to_owned();
-            all[at].clone_from(&value);
-            (value, Needs::Change)
+            let stale = made_relay.filter(|made| Some(*made) != relay && has(text, made));
+            let missing = relay.filter(|term| !has(text, term));
+            if lets(text, sender) && stale.is_none() && missing.is_none() {
+                (text.clone(), Needs::Nothing)
+            } else {
+                relay_added = missing.is_some();
+                let mut terms: Vec<String> = Vec::new();
+                if !lets(text, sender) {
+                    terms.push(format!("a:{sender}"));
+                }
+                terms.extend(missing.map(str::to_owned));
+                terms.extend(
+                    text.split_whitespace()
+                        .skip(1)
+                        .filter(|term| stale.is_none_or(|stale| !same_term(term, stale)))
+                        .map(str::to_owned),
+                );
+                let value = format!("v=spf1 {}", terms.join(" ")).trim_end().to_owned();
+                all[at].clone_from(&value);
+                (value, Needs::Change)
+            }
         }
     };
     Ok(Record {
@@ -584,15 +665,16 @@ fn spf(name: String, records: &[String], sender: &str) -> Result<Record, PlanErr
         needs,
         seen: false,
         all,
+        relay_added,
     })
 }
 
-/// An SPF record without this server, or `None` when that was all it was
-/// for.
-fn without(spf: &str, sender: &str, made: bool) -> Option<String> {
+/// An SPF record without this server and the relay term Accordion added,
+/// or `None` when that was all it was for.
+fn without(spf: &str, sender: &str, relay: Option<&str>, made: bool) -> Option<String> {
     let rest: Vec<&str> = spf
         .split_whitespace()
-        .filter(|term| !is_term(term, sender))
+        .filter(|term| !is_term(term, sender) && relay.is_none_or(|relay| !same_term(term, relay)))
         .collect();
     let empty = matches!(rest[..], [_] | [_, "~all"]);
     (!(made && empty)).then(|| rest.join(" "))
@@ -611,23 +693,31 @@ fn dkim(name: String, records: &[String], value: String) -> Record {
         value,
         needs,
         seen: false,
+        relay_added: false,
     }
 }
 
-fn dmarc(name: String, records: &[String]) -> Record {
-    let is_policy = |text: &&String| {
-        text.trim_start()
-            .to_ascii_lowercase()
-            .starts_with("v=dmarc1")
-    };
-    let (value, needs) = match records.iter().find(is_policy) {
-        Some(text) => (text.clone(), Needs::Nothing),
-        None => (POLICY.to_owned(), Needs::New),
-    };
+/// The domain's DMARC policy: the one that's there, or Accordion's. While
+/// the domain's mail comes here, it asks for reports at `reports`, and
+/// otherwise it doesn't, since they'd go wherever the domain's mail goes.
+fn dmarc(name: String, records: &[String], reports: &str, wanted: bool) -> Record {
     let mut all = records.to_vec();
-    if needs == Needs::New {
-        all.push(value.clone());
-    }
+    let (value, needs) = match records.iter().position(|text| is_dmarc(text)) {
+        Some(at) => {
+            let value = with_reports(&records[at], reports, wanted);
+            let needs = match value == records[at] {
+                true => Needs::Nothing,
+                false => Needs::Change,
+            };
+            all[at].clone_from(&value);
+            (value, needs)
+        }
+        None => {
+            let value = with_reports(POLICY, reports, wanted);
+            all.push(value.clone());
+            (value, Needs::New)
+        }
+    };
     Record {
         purpose: Purpose::Dmarc,
         name,
@@ -635,7 +725,64 @@ fn dmarc(name: String, records: &[String]) -> Record {
         needs,
         seen: false,
         all,
+        relay_added: false,
     }
+}
+
+fn is_dmarc(text: &str) -> bool {
+    text.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("v=dmarc1")
+}
+
+/// A DMARC record that does or doesn't ask for reports at `address`, beside
+/// any other place it asks for them. One that already does stays as it is.
+fn with_reports(text: &str, address: &str, wanted: bool) -> String {
+    let ours = format!("mailto:{address}");
+    // A place can say how large a report it takes, after a "!".
+    let is_ours = |place: &str| {
+        let place = place.trim();
+        let place = place.split_once('!').map_or(place, |(place, _)| place);
+        place.eq_ignore_ascii_case(&ours)
+    };
+    let mut tags: Vec<String> = text
+        .split(';')
+        .map(|tag| tag.trim().to_owned())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    let rua = tags.iter().position(|tag| {
+        tag.split_once('=')
+            .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("rua"))
+    });
+    let places: Vec<String> = match rua {
+        Some(at) => tags[at]
+            .split_once('=')
+            .map(|(_, places)| places)
+            .unwrap_or_default()
+            .split(',')
+            .map(|place| place.trim().to_owned())
+            .filter(|place| !place.is_empty())
+            .collect(),
+        None => Vec::new(),
+    };
+    let there = places.iter().any(|place| is_ours(place));
+    if there == wanted {
+        return text.to_owned();
+    }
+    let places: Vec<String> = match wanted {
+        true => places.into_iter().chain([ours]).collect(),
+        false => places.into_iter().filter(|place| !is_ours(place)).collect(),
+    };
+    let tag = (!places.is_empty()).then(|| format!("rua={}", places.join(",")));
+    match (rua, tag) {
+        (Some(at), Some(tag)) => tags[at] = tag,
+        (Some(at), None) => {
+            tags.remove(at);
+        }
+        (None, Some(tag)) => tags.push(tag),
+        (None, None) => {}
+    }
+    tags.join("; ")
 }
 
 /// Who looks after mail at a server, when the name says so, for telling
@@ -671,8 +818,16 @@ mod tests {
     const SENDER: &str = "mail.home.example.com";
 
     fn plan(records: &[&str]) -> (String, Needs, Vec<String>) {
+        plan_with(records, None, None)
+    }
+
+    fn plan_with(
+        records: &[&str],
+        relay: Option<&str>,
+        made: Option<&str>,
+    ) -> (String, Needs, Vec<String>) {
         let records: Vec<String> = records.iter().map(|&text| text.to_owned()).collect();
-        let record = spf("example.com".into(), &records, SENDER).unwrap();
+        let record = spf("example.com".into(), &records, SENDER, relay, made).unwrap();
         (record.value, record.needs, record.all)
     }
 
@@ -710,35 +865,96 @@ mod tests {
         assert_eq!(plan(&["v=spf10 ~all"]).1, Needs::New);
         let two = ["v=spf1 ~all".to_owned(), "v=spf1 -all".to_owned()];
         assert!(matches!(
-            spf("example.com".into(), &two, SENDER),
+            spf("example.com".into(), &two, SENDER, None, None),
             Err(PlanError::ManySpf(_))
         ));
     }
 
     #[test]
-    fn leaves_the_spf_record_again() {
-        let ours = "v=spf1 a:mail.home.example.com ~all";
-        assert_eq!(without(ours, SENDER, true), None);
-        // It was there before, so it stays, even if it says little.
-        assert_eq!(without(ours, SENDER, false).unwrap(), "v=spf1 ~all");
-        let more = "v=spf1 a:mail.home.example.com include:a.example ~all";
+    fn adds_the_relay_and_takes_out_the_last_one() {
+        const RELAY: &str = "include:spf.smtp2go.com";
         assert_eq!(
-            without(more, SENDER, true).unwrap(),
-            "v=spf1 include:a.example ~all"
+            plan_with(&[], Some(RELAY), None).0,
+            "v=spf1 a:mail.home.example.com include:spf.smtp2go.com ~all"
+        );
+        let ours = "v=spf1 a:mail.home.example.com include:_spf.google.com ~all";
+        let (value, needs, _) = plan_with(&[ours], Some(RELAY), None);
+        assert_eq!(
+            value,
+            "v=spf1 include:spf.smtp2go.com a:mail.home.example.com include:_spf.google.com ~all"
+        );
+        assert_eq!(needs, Needs::Change);
+        // There already, so nothing to do.
+        assert_eq!(plan_with(&[&value], Some(RELAY), None).1, Needs::Nothing);
+        // Another relay, or none: Accordion's term comes out.
+        let (other, needs, _) = plan_with(&[&value], Some("include:mailgun.org"), Some(RELAY));
+        assert_eq!(needs, Needs::Change);
+        assert_eq!(
+            other,
+            "v=spf1 include:mailgun.org a:mail.home.example.com include:_spf.google.com ~all"
+        );
+        assert_eq!(plan_with(&[&value], None, Some(RELAY)).0, ours);
+        // One someone put there stays.
+        assert_eq!(plan_with(&[&value], None, None).1, Needs::Nothing);
+        assert_eq!(
+            without(&value, SENDER, Some(RELAY), false).unwrap(),
+            "v=spf1 include:_spf.google.com ~all"
         );
     }
 
     #[test]
+    fn leaves_the_spf_record_again() {
+        let ours = "v=spf1 a:mail.home.example.com ~all";
+        assert_eq!(without(ours, SENDER, None, true), None);
+        // It was there before, so it stays, even if it says little.
+        assert_eq!(without(ours, SENDER, None, false).unwrap(), "v=spf1 ~all");
+        let more = "v=spf1 a:mail.home.example.com include:a.example ~all";
+        assert_eq!(
+            without(more, SENDER, None, true).unwrap(),
+            "v=spf1 include:a.example ~all"
+        );
+    }
+
+    const REPORTS_AT: &str = "dmarc-reports@example.com";
+
+    #[test]
     fn keeps_a_dmarc_record_thats_there() {
         let strict = ["v=DMARC1; p=reject".to_owned()];
-        let record = dmarc("_dmarc.example.com".into(), &strict);
+        let record = dmarc("_dmarc.example.com".into(), &strict, REPORTS_AT, false);
         assert_eq!(
             (record.value, record.needs),
             (strict[0].clone(), Needs::Nothing)
         );
-        let record = dmarc("_dmarc.example.com".into(), &["other".to_owned()]);
+        let other = ["other".to_owned()];
+        let record = dmarc("_dmarc.example.com".into(), &other, REPORTS_AT, false);
         assert_eq!(record.needs, Needs::New);
         assert_eq!(record.all, ["other", POLICY]);
+    }
+
+    #[test]
+    fn asks_for_reports_while_mail_comes_here() {
+        let record = dmarc("_dmarc.example.com".into(), &[], REPORTS_AT, true);
+        assert_eq!(
+            record.value,
+            "v=DMARC1; p=none; rua=mailto:dmarc-reports@example.com"
+        );
+        // Beside a place someone chose, which stays.
+        let theirs = "v=DMARC1; p=quarantine; rua=mailto:d@reports.example.net; pct=100";
+        let both = "v=DMARC1; p=quarantine; \
+                    rua=mailto:d@reports.example.net,mailto:dmarc-reports@example.com; pct=100";
+        let record = dmarc(
+            "_dmarc.example.com".into(),
+            &[theirs.into()],
+            REPORTS_AT,
+            true,
+        );
+        assert_eq!((record.value.as_str(), record.needs), (both, Needs::Change));
+        assert_eq!(with_reports(both, REPORTS_AT, true), both);
+        assert_eq!(with_reports(both, REPORTS_AT, false), theirs);
+        // Asking with a size limit counts too.
+        let limited = "v=DMARC1;p=none;rua=MAILTO:dmarc-reports@example.com!10m";
+        assert_eq!(with_reports(limited, REPORTS_AT, true), limited);
+        assert_eq!(with_reports(limited, REPORTS_AT, false), "v=DMARC1; p=none");
     }
 
     #[test]

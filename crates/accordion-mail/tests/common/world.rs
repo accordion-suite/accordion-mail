@@ -5,15 +5,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use accordion_module::internet::{
-    Arrival, Connection, Encrypt, FetchError, Fetched, LookupError, MailServer, Published,
+    Arrival, Connection, Dane, Encrypt, FetchError, Fetched, LookupError, MailServer, Published,
     Receiving, RecordsError,
 };
 use accordion_module::{BoxFuture, Internet};
+use base64ct::{Base64, Encoding};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::ServerConfig;
+use rustls::pki_types::CertificateDer;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -50,12 +53,17 @@ struct Inside {
     connections: Vec<IpAddr>,
     /// What web addresses hold.
     web: HashMap<String, Vec<u8>>,
+    /// Policies at https addresses, with their type.
+    policies: HashMap<String, (Option<String>, Vec<u8>)>,
+    /// What signed DNS says about each mail server's certificate.
+    dane: HashMap<String, Result<Dane, LookupError>>,
     /// The web addresses Accordion fetched, in order.
     fetched: Vec<String>,
 }
 
 impl World {
     pub fn new() -> Arc<Self> {
+        accordion_mail::trust_for_tests(authority().der.clone());
         Arc::new(Self::default())
     }
 
@@ -139,6 +147,17 @@ impl World {
     /// Puts `contents` at a web address.
     pub fn put_web(&self, address: &str, contents: &[u8]) {
         self.change(|it| it.web.insert(address.to_owned(), contents.to_vec()));
+    }
+
+    /// Puts a policy at an https address, such as a domain's MTA-STS one.
+    pub fn put_policy(&self, address: &str, kind: Option<&str>, contents: &str) {
+        let policy = (kind.map(str::to_owned), contents.as_bytes().to_vec());
+        self.change(|it| it.policies.insert(address.to_owned(), policy));
+    }
+
+    /// Says what signed DNS says about `host`'s certificate.
+    pub fn set_dane(&self, host: &str, dane: Result<Dane, LookupError>) {
+        self.change(|it| it.dane.insert(host.to_owned(), dane));
     }
 
     /// The web addresses Accordion fetched, in order.
@@ -301,8 +320,12 @@ impl Internet for World {
         })
     }
 
+    fn dane(&self, _: &str, host: &str) -> BoxFuture<Result<Dane, LookupError>> {
+        let found = self.change(|it| it.dane.get(host).cloned().unwrap_or(Ok(Dane::None)));
+        Box::pin(async move { found })
+    }
+
     fn connect(&self, to: SocketAddr) -> BoxFuture<io::Result<TcpStream>> {
-        assert_eq!(to.port(), 25);
         let port = self.change(|it| {
             it.connections.push(to.ip());
             it.ports.get(&to.ip()).copied()
@@ -328,7 +351,55 @@ impl Internet for World {
             }
         })
     }
+
+    fn fetch_exactly(&self, address: &str, max: usize) -> BoxFuture<Result<Fetched, FetchError>> {
+        let found = self.change(|it| {
+            it.fetched.push(address.to_owned());
+            it.policies.get(address).cloned()
+        });
+        Box::pin(async move {
+            match found {
+                Some((_, body)) if body.len() > max => Err(FetchError::TooBig),
+                Some((kind, body)) => Ok(Fetched { kind, body }),
+                None => Err(FetchError::Status(404)),
+            }
+        })
+    }
 }
+
+/// The certificate a stand-in server shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Cert {
+    /// One nobody vouches for, as many mail servers have.
+    #[default]
+    SelfSigned,
+    /// One the stand-in authority made for this name, which Mail trusts in
+    /// tests as an authority the computer has.
+    Valid(String),
+}
+
+/// The stand-in authority, made once for every test.
+pub struct Authority {
+    pub der: CertificateDer<'static>,
+    issuer: Issuer<'static, KeyPair>,
+}
+
+pub fn authority() -> &'static Authority {
+    static AUTHORITY: OnceLock<Authority> = OnceLock::new();
+    AUTHORITY.get_or_init(|| {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let cert = params.self_signed(&key).unwrap();
+        Authority {
+            der: cert.der().clone(),
+            issuer: Issuer::new(params, key),
+        }
+    })
+}
+
+/// A certificate chain and its key.
+pub type Chain = (Vec<CertificateDer<'static>>, Vec<u8>);
 
 /// How a mail server's encryption is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,6 +417,9 @@ type ToAnswer = Box<dyn Fn(&str) -> &'static str + Send>;
 /// A mail server, and what it took.
 pub struct Post {
     pub tls: Tls,
+    pub cert: Cert,
+    /// The username and password it asks for, as a relay does.
+    pub auth: Option<(&'static str, &'static str)>,
     pub greeting: &'static str,
     pub size: Option<u64>,
     /// What it answers to an address, such as "250 OK". Tests change it.
@@ -356,6 +430,8 @@ pub struct Post {
     pub slow: Duration,
     /// Whether a client went on after someone meddled.
     pub went_on: AtomicBool,
+    /// Whether a client tried to sign in, rightly or not.
+    pub heard_auth: AtomicBool,
     pub got: Mutex<Vec<Got>>,
 }
 
@@ -364,6 +440,8 @@ pub struct Post {
 pub struct Got {
     pub hello: String,
     pub encrypted: bool,
+    /// Who signed in, and with what password.
+    pub signed_in: Option<(String, String)>,
     pub from: String,
     pub to: Vec<String>,
     pub message: Vec<u8>,
@@ -373,12 +451,15 @@ impl Default for Post {
     fn default() -> Self {
         Self {
             tls: Tls::Works,
+            cert: Cert::SelfSigned,
+            auth: None,
             greeting: "220 ready",
             size: Some(35_000_000),
             to: Mutex::new(Box::new(|_| "250 OK")),
             end: Mutex::new("250 2.0.0 OK queued"),
             slow: Duration::ZERO,
             went_on: AtomicBool::new(false),
+            heard_auth: AtomicBool::new(false),
             got: Mutex::default(),
         }
     }
@@ -430,6 +511,9 @@ impl Post {
                     if self.tls != Tls::None && !got.encrypted {
                         reply.push_str("250-STARTTLS\r\n");
                     }
+                    if self.auth.is_some() {
+                        reply.push_str("250-AUTH LOGIN PLAIN\r\n");
+                    }
                     reply + "250 HELP"
                 }
                 "STARTTLS" => {
@@ -445,12 +529,35 @@ impl Post {
                     if self.tls == Tls::Broken {
                         return Ok(());
                     }
-                    let stream = TlsAcceptor::from(certificate())
+                    let stream = TlsAcceptor::from(self.certificate())
                         .accept(talk.into_inner())
                         .await?;
                     talk = BufReader::new(Box::new(stream));
                     got.encrypted = true;
                     continue;
+                }
+                "AUTH" => {
+                    self.heard_auth.store(true, Ordering::SeqCst);
+                    let given = line.strip_prefix("AUTH PLAIN ").unwrap_or_default();
+                    let decoded = Base64::decode_vec(given).unwrap_or_default();
+                    let parts: Vec<String> = decoded
+                        .split(|byte| *byte == 0)
+                        .map(|part| String::from_utf8_lossy(part).into_owned())
+                        .collect();
+                    match (parts.as_slice(), self.auth) {
+                        ([none, user, password], Some((wanted_user, wanted_password)))
+                            if none.is_empty()
+                                && user == wanted_user
+                                && password == wanted_password =>
+                        {
+                            got.signed_in = Some((user.clone(), password.clone()));
+                            "235 2.7.0 Signed in".to_owned()
+                        }
+                        _ => "535 5.7.8 Wrong username or password".to_owned(),
+                    }
+                }
+                "MAIL" if self.auth.is_some() && got.signed_in.is_none() => {
+                    "530 5.7.0 Sign in first".to_owned()
                 }
                 "MAIL" => {
                     got.from = inside(line);
@@ -494,18 +601,63 @@ impl Post {
     }
 }
 
+impl Post {
+    /// The certificate chain it shows, with its key, made once for each
+    /// kind.
+    pub fn chain(&self) -> Chain {
+        static MADE: OnceLock<Mutex<HashMap<Cert, Chain>>> = OnceLock::new();
+        let mut made = MADE.get_or_init(Mutex::default).lock().unwrap();
+        made.entry(self.cert.clone())
+            .or_insert_with(|| match &self.cert {
+                Cert::SelfSigned => {
+                    let made =
+                        rcgen::generate_simple_self_signed(vec!["someone.else.example".into()])
+                            .unwrap();
+                    (
+                        vec![made.cert.der().clone()],
+                        made.signing_key.serialize_der(),
+                    )
+                }
+                Cert::Valid(host) => {
+                    let key = KeyPair::generate().unwrap();
+                    let cert = CertificateParams::new(vec![host.clone()])
+                        .unwrap()
+                        .signed_by(&key, &authority().issuer)
+                        .unwrap();
+                    (
+                        vec![cert.der().clone(), authority().der.clone()],
+                        key.serialize_der(),
+                    )
+                }
+            })
+            .clone()
+    }
+
+    fn certificate(&self) -> Arc<ServerConfig> {
+        let (chain, key) = self.chain();
+        server_config(chain, key)
+    }
+}
+
 /// A certificate nobody vouches for, as many mail servers have.
-#[allow(deprecated)]
 fn certificate() -> Arc<ServerConfig> {
     let made = rcgen::generate_simple_self_signed(vec!["someone.else.example".into()]).unwrap();
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+    server_config(
+        vec![made.cert.der().clone()],
+        made.signing_key.serialize_der(),
+    )
+}
+
+#[allow(deprecated)]
+fn server_config(chain: Vec<CertificateDer<'static>>, key: Vec<u8>) -> Arc<ServerConfig> {
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     Arc::new(
         ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(vec![made.cert.der().clone()], key)
+            .with_single_cert(chain, key)
             .unwrap(),
     )
 }

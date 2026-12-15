@@ -22,6 +22,7 @@ use crate::compose::Letter;
 use crate::domains::{self, Domain, PlanError, Record};
 use crate::message::Person;
 use crate::outside::{plain, sent_now};
+use crate::relay;
 use crate::sign::DomainKey;
 use crate::smtp::{self, Outcome, Parcel, Reason};
 use crate::store::Error;
@@ -63,7 +64,7 @@ pub(super) fn admins_only(me: &SignedIn) -> Result<(), ApiError> {
 impl From<PlanError> for ApiError {
     fn from(err: PlanError) -> Self {
         let status = match err {
-            PlanError::ManySpf(_) => StatusCode::CONFLICT,
+            PlanError::ManySpf(_) | PlanError::NotManaged => StatusCode::CONFLICT,
             PlanError::Lookup(_) | PlanError::Host(_) => StatusCode::BAD_GATEWAY,
         };
         Self::new(status, err.to_string())
@@ -71,14 +72,14 @@ impl From<PlanError> for ApiError {
 }
 
 impl MailState {
-    async fn domain(&self, name: &str) -> Result<Domain, ApiError> {
+    pub(super) async fn domain(&self, name: &str) -> Result<Domain, ApiError> {
         Ok(domains::find(&self.store.db, name)
             .await?
             .ok_or(Error::NoDomain)?)
     }
 
     /// The name this server sends from, which needs a name of its own.
-    fn sender(&self) -> Result<String, ApiError> {
+    pub(super) fn sender(&self) -> Result<String, ApiError> {
         self.addresses.sender().ok_or_else(|| {
             ApiError::new(
                 StatusCode::CONFLICT,
@@ -122,16 +123,34 @@ struct DomainView {
     last_sent_at: Option<String>,
     /// How many addresses messages from it are waiting to reach.
     waiting: u64,
+    /// The relay it falls back on, if any.
+    relay: Option<RelaySummary>,
+}
+
+#[derive(Serialize)]
+struct RelaySummary {
+    /// Such as "SMTP2GO".
+    name: String,
+    /// Whether all mail outside goes through it.
+    everything: bool,
+    /// Why the last try through it failed, until one works.
+    problem: Option<String>,
 }
 
 impl DomainView {
     async fn new(state: &MailState, domain: &Domain) -> Result<Self, Error> {
+        let relay = relay::find(&state.store.db, &domain.name).await?;
         Ok(Self {
             name: domain.name.clone(),
             on: domain.on,
             main: domain.main,
             last_sent_at: domain.last_sent_at.clone(),
             waiting: domains::waiting(&state.store.db, &domain.name).await?,
+            relay: relay.map(|relay| RelaySummary {
+                name: relay.name(),
+                everything: relay.everything,
+                problem: relay.problem,
+            }),
         })
     }
 }
@@ -462,7 +481,8 @@ struct TestView {
     taken: bool,
     /// Who runs their server, when its name says so.
     service: Option<&'static str>,
-    /// Why not: "no_server", "unreachable", "too_large", or "said".
+    /// Why not: "no_server", "unreachable", "too_large", "said", "insecure",
+    /// or "relay".
     #[serde(skip_serializing_if = "Option::is_none")]
     why: Option<&'static str>,
     /// What their server said.
@@ -470,6 +490,8 @@ struct TestView {
     said: Option<String>,
     /// Whether it may work later.
     later: bool,
+    /// Whether it went through the domain's relay.
+    relayed: bool,
 }
 
 /// `POST /domains/{name}/test`: sends a test message now, and says what the
@@ -533,10 +555,14 @@ async fn test(
         to: &[plain(&to, &to_domain)],
         message: &signed,
     };
-    let sending = smtp::deliver(state.internet.as_ref(), &parcel);
-    let (server, outcome) = match tokio::time::timeout(TEST_FOR, sending).await {
-        Ok(report) => (report.server, report.outcomes.into_iter().next()),
-        Err(_) => (None, None),
+    let sending = relay::send(&state.store.db, state.internet.as_ref(), &name, &parcel);
+    let (server, outcome, relayed) = match tokio::time::timeout(TEST_FOR, sending).await {
+        Ok(sent) => {
+            let sent = sent?;
+            let outcome = sent.report.outcomes.into_iter().next();
+            (sent.report.server, outcome, sent.relayed)
+        }
+        Err(_) => (None, None, false),
     };
     let (reason, later) = match outcome.unwrap_or(Outcome::Later(Reason::Unreachable)) {
         Outcome::Taken => {
@@ -552,6 +578,8 @@ async fn test(
         Some(Reason::Unreachable) => (Some("unreachable"), None),
         Some(Reason::TooLarge(_)) => (Some("too_large"), None),
         Some(Reason::Said(said)) => (Some("said"), Some(said.clone())),
+        Some(Reason::Insecure) => (Some("insecure"), None),
+        Some(Reason::Relay(why)) => (Some("relay"), Some(why.clone())),
     };
     Ok(Json(TestView {
         taken: reason.is_none(),
@@ -559,5 +587,6 @@ async fn test(
         why,
         said,
         later,
+        relayed,
     }))
 }

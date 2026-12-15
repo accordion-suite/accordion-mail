@@ -35,7 +35,9 @@ use tokio::task::JoinSet;
 use crate::OWNER;
 use crate::addresses::{Addresses, Destination, Directory};
 use crate::bell::ring;
+use crate::domains::REPORTS;
 use crate::frames::{Answer, Ask, Envelope, FromReceiver, Hello, ToReceiver, Verdict, head};
+use crate::reports;
 use crate::smtp_in;
 use crate::spam::{self, MAX_WORDS};
 use crate::store::{Error, Insert, Role, Store, arrange, ensure_account, insert, role_id};
@@ -452,6 +454,9 @@ impl Session {
             Ok(directory) => directory,
             Err(_) => return Answer::reply(451, "4.3.0 Try again later"),
         };
+        if is_reports(&directory, address) {
+            return Answer::reply(250, "2.1.5 OK");
+        }
         match destination(&directory, address) {
             Destination::Local(_) => Answer::reply(250, "2.1.5 OK"),
             Destination::Nobody => Answer::reply(550, "5.1.1 There's nobody at this address"),
@@ -489,12 +494,19 @@ impl Session {
         }
         let mut people: BTreeSet<UserId> = BTreeSet::new();
         let mut tests = Vec::new();
+        let mut report = false;
         for address in &envelope.recipients {
             if let Some(token) = self.test_token(address) {
                 tests.push(token);
+            } else if is_reports(&directory, address) {
+                report = true;
             } else if let Destination::Local(local) = destination(&directory, address) {
                 people.insert(local.id);
             }
+        }
+        if report && let Err(err) = self.read_reports(&envelope, &message).await {
+            tracing::warn!(%err, "couldn't keep a report about a domain's mail");
+            return Answer::reply(451, "4.3.0 Try again later");
         }
         for token in tests {
             if let Err(err) = note_test(&self.store.db, &token, &envelope).await {
@@ -526,6 +538,37 @@ impl Session {
             (true, false) => Answer::reply(452, "4.2.2 A mailbox here is full, try again later"),
             (false, false) => Answer::reply(250, "2.0.0 Taken"),
         }
+    }
+
+    /// Keeps the reports in a message to `dmarc-reports@`, if it passed the
+    /// checks: anyone could send one that says it's from Google. One that
+    /// can't be read is dropped, since sending it again changes nothing.
+    async fn read_reports(&self, envelope: &Envelope, message: &[u8]) -> Result<(), Error> {
+        let checks = &envelope.checks;
+        let Some(reporter) = checks.from_domain.as_deref() else {
+            return Ok(());
+        };
+        if checks.verdict != Verdict::Pass {
+            tracing::info!(%reporter, "dropped a report about a domain's mail that failed the checks");
+            return Ok(());
+        }
+        let reports = match self
+            .thumbnails
+            .run_command(&[reports::COMMAND], message)
+            .await
+        {
+            Ok(output) => {
+                serde_json::from_slice::<Vec<reports::Report>>(&output).unwrap_or_default()
+            }
+            Err(why) => {
+                tracing::info!(%why, %reporter, "couldn't read a report about a domain's mail");
+                return Ok(());
+            }
+        };
+        for report in reports {
+            reports::keep(&self.store.db, reporter, report).await?;
+        }
+        Ok(())
     }
 
     /// Keeps one person's copy, in their Inbox, or in Spam when it failed
@@ -609,6 +652,15 @@ impl Session {
         self.store.unread.notify_one();
         Ok(())
     }
+}
+
+/// Whether `address` is where other servers send reports about one of this
+/// server's domains.
+fn is_reports(directory: &Directory, address: &str) -> bool {
+    let lower = address.trim().to_lowercase();
+    lower
+        .rsplit_once('@')
+        .is_some_and(|(name, host)| name == REPORTS && directory.is_ours(host))
 }
 
 /// Where mail to `address` goes, with the addresses other servers expect a

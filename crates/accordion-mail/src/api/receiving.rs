@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::MailState;
 use super::domains::admins_only;
-use crate::domains::{self, Domain};
+use crate::domains::{self, Domain, PlanError};
 use crate::incoming::{self, TestArrival};
 
 pub(super) fn routes() -> Router<MailState> {
@@ -205,7 +205,27 @@ async fn receive(
     domains::set_receiving(&state.store.db, &domain.name, Some(before)).await?;
     state.record(&me, &domain.name, "receiving").await;
     let domain = state.on_domain(&me, &name).await?;
+    state.ask_for_reports(&domain).await;
     Ok(Json(state.receiving_view(&domain).await?))
+}
+
+impl MailState {
+    /// Has the domain's DMARC record ask for reports here while its mail
+    /// comes here, and not otherwise, where Accordion can change it.
+    /// Elsewhere, the domain's records page shows the change.
+    async fn ask_for_reports(&self, domain: &Domain) {
+        let Some(sender) = self.addresses.sender() else {
+            return;
+        };
+        let changed = domain
+            .change_records(&self.store.db, self.internet.as_ref(), &sender)
+            .await;
+        if let Err(err) = changed
+            && !matches!(err, PlanError::NotManaged)
+        {
+            tracing::warn!(%err, domain = %domain.name, "couldn't change where reports go");
+        }
+    }
 }
 
 /// `DELETE /domains/{name}/receiving`: sends the domain's mail where it went
@@ -226,6 +246,7 @@ async fn stop(
     domains::set_receiving(&state.store.db, &domain.name, None).await?;
     state.record(&me, &domain.name, "not_receiving").await;
     let domain = state.on_domain(&me, &name).await?;
+    state.ask_for_reports(&domain).await;
     Ok(Json(state.receiving_view(&domain).await?))
 }
 

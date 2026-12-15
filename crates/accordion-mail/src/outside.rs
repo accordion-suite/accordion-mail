@@ -27,8 +27,9 @@ use crate::compose::without_bcc;
 use crate::domains;
 use crate::message::Person;
 use crate::queue::{Undeliverable, Waits};
+use crate::relay;
 use crate::sign::with_whole_lines;
-use crate::smtp::{self, Outcome, Parcel, Reason};
+use crate::smtp::{Outcome, Parcel, Reason};
 use crate::store::{Error, Store, hash_from};
 
 /// How long a message is tried for, in days. Other servers are down for a
@@ -276,11 +277,17 @@ impl Outside {
             to: &to,
             message: &signed,
         };
-        let report = smtp::deliver(self.internet.as_ref(), &parcel).await;
-        if report.outcomes.contains(&Outcome::Taken) {
+        let sent = relay::send(
+            &self.store.db,
+            self.internet.as_ref(),
+            &domain.name,
+            &parcel,
+        )
+        .await?;
+        if sent.report.outcomes.contains(&Outcome::Taken) {
             sent_now(&self.store, &domain.name).await?;
         }
-        Ok(report.outcomes)
+        Ok(sent.report.outcomes)
     }
 
     /// Notes what became of a message for one address.
@@ -401,6 +408,15 @@ pub(crate) fn in_words(reason: &Reason, domain: &str) -> String {
                 .to_owned()
         }
         Reason::Said(said) => format!("Their mail server said:\n\n{said}"),
+        Reason::Insecure => format!(
+            "{domain} asks for mail to come only over encryption it can check, and its mail \
+             servers' didn't pass for {KEPT_FOR} days. Reach them another way, or ask them to \
+             check their mail server's certificate."
+        ),
+        Reason::Relay(_) => format!(
+            "The relay this server sends mail through didn't take it for {KEPT_FOR} days. Ask \
+             your admin to check Mail in Settings."
+        ),
     }
 }
 
@@ -408,6 +424,8 @@ pub(crate) fn in_words(reason: &Reason, domain: &str) -> String {
 pub(crate) fn waits(why: Option<&str>) -> Waits {
     match why.map(Reason::parse) {
         Some(Reason::Said(said)) => Waits::Said(said),
+        Some(Reason::Insecure) => Waits::Insecure,
+        Some(Reason::Relay(_)) => Waits::Relay,
         _ => Waits::Unreachable,
     }
 }
