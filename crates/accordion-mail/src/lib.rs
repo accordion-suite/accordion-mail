@@ -19,6 +19,7 @@ mod incoming;
 mod maildir;
 pub mod message;
 mod outside;
+mod pictures;
 mod queue;
 mod reader;
 mod search;
@@ -26,6 +27,7 @@ pub mod show;
 mod sign;
 mod smtp;
 mod smtp_in;
+mod spam;
 mod store;
 mod threads;
 mod words;
@@ -57,6 +59,8 @@ static MIGRATIONS: &[Migration] = &[
     bell::MIGRATION,
     domains::MIGRATION,
     incoming::MIGRATION,
+    spam::MIGRATION,
+    pictures::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.
@@ -76,7 +80,7 @@ pub fn answer(command: &OsStr, args: impl Iterator<Item = OsString>) -> Option<i
     match command.to_str()? {
         message::COMMAND => Some(message::main()),
         message::PART_COMMAND => Some(message::part_main(args)),
-        show::COMMAND => Some(show::main()),
+        show::COMMAND => Some(show::main(args)),
         show::QUOTE_COMMAND => Some(show::quote_main(args)),
         smtp_in::COMMAND => Some(smtp_in::main()),
         words::COMMAND => Some(words::main()),
@@ -131,8 +135,10 @@ impl Module for Mail {
             let outside = outside::Outside::new(store.clone(), &services, addresses.clone());
             let queue = queue::Queue::new(store.clone(), &services, addresses);
             let indexer = words::Indexer::new(store.clone(), &services);
+            let learner = spam::Learner::new(store.db.clone());
             let reader = reader::Reader::new(store, &services);
-            let (stopped, delivering, sending, indexing, reading, receiving) = (
+            let (stopped, delivering, sending, indexing, reading, receiving, learning) = (
+                stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
@@ -152,7 +158,8 @@ impl Module for Mail {
                         outside.run(sending),
                         indexer.run(indexing),
                         reader.run(reading),
-                        incoming.run(receiving)
+                        incoming.run(receiving),
+                        learner.run(learning)
                     );
                 })),
             })

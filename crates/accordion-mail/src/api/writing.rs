@@ -20,7 +20,7 @@ use crate::addresses::{Destination, Directory};
 use crate::compose::{File, Letter, content_type, escaped, quoted};
 use crate::drafts::{Answers, Draft, DraftFile, How, MAX_FILES_SIZE, NewFile, Outgoing, Saved};
 use crate::message::{COMMAND, MAX_MESSAGE, Person, Read};
-use crate::show::{QUOTE_COMMAND, Quoted, picture_type};
+use crate::show::{FORWARD, QUOTE_COMMAND, Quoted, picture_type};
 use crate::store::{Error, Message};
 
 /// The largest draft, as JSON: its text twice, as a page and on its own.
@@ -409,7 +409,10 @@ impl MailState {
             other => other?,
         };
         let name = MessageId::generate().as_uuid().simple().to_string();
-        let answer = self.run(&message, &[QUOTE_COMMAND, &name]).await?;
+        let answer = match answers.how {
+            How::Forward => self.run(&message, &[QUOTE_COMMAND, &name, FORWARD]).await?,
+            How::Reply => self.run(&message, &[QUOTE_COMMAND, &name]).await?,
+        };
         let quoted: Quoted = serde_json::from_slice(&answer).map_err(|err| {
             tracing::warn!(%err, message = %message.id, "the sandbox answered with something else");
             ApiError::server_problem()

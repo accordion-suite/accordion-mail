@@ -140,7 +140,7 @@ pub fn main() -> i32 {
 }
 
 /// What someone reading the message sees, as plain text.
-fn text(contents: &[u8]) -> Option<String> {
+pub(crate) fn text(contents: &[u8]) -> Option<String> {
     let message = MessageParser::default().parse(contents)?;
     let mut text = String::new();
     // The parts that are shown: the page rather than the plain text, when

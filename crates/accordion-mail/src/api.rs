@@ -7,6 +7,7 @@
 
 mod bell;
 mod domains;
+mod filter;
 mod receiving;
 mod writing;
 
@@ -63,6 +64,8 @@ pub(crate) struct MailState {
     pub reads: Arc<Semaphore>,
     /// Listens for mail while there's a domain.
     pub ears: crate::incoming::Ears,
+    /// Pictures from the internet, fetched for readers.
+    pub pictures: crate::pictures::Pictures,
 }
 
 impl MailState {
@@ -82,6 +85,7 @@ impl MailState {
             internet: services.internet.clone(),
             reads: Arc::new(Semaphore::new(READS)),
             ears,
+            pictures: crate::pictures::Pictures::new(services.internet.clone()),
         }
     }
 }
@@ -104,6 +108,7 @@ pub(crate) fn routes(state: MailState) -> Router {
         .route("/trash", delete(empty_trash))
         .route("/spam", delete(empty_spam))
         .route("/messages/{id}/page", get(page))
+        .route("/messages/{id}/pictures/{place}", get(picture))
         .route("/messages/{id}/original", get(original))
         .route("/messages/{id}/parts/{part}", get(part))
         .route("/messages/{id}/parts/{part}/save", post(save_part))
@@ -111,6 +116,7 @@ pub(crate) fn routes(state: MailState) -> Router {
         .merge(bell::routes())
         .merge(domains::routes())
         .merge(receiving::routes())
+        .merge(filter::routes())
         .with_state(state)
 }
 
@@ -244,6 +250,7 @@ struct List {
     sent: MailboxId,
     drafts: MailboxId,
     inbox: MailboxId,
+    spam: MailboxId,
     /// Inbox and the rest, which aren't shown as labels.
     roles: BTreeSet<MailboxId>,
 }
@@ -267,6 +274,7 @@ async fn list(state: &MailState, owner: UserId, name: &str) -> Result<List, ApiE
         sent: with(Role::Sent)?,
         drafts: with(Role::Drafts)?,
         inbox: with(Role::Inbox)?,
+        spam: with(Role::Spam)?,
         roles: roles.into_values().collect(),
     })
 }
@@ -629,8 +637,22 @@ struct MessageView {
     /// Whether it came from another server that failed the checks of
     /// where mail comes from, so it may not be from who it says.
     failed_checks: bool,
+    /// Whether the spam filter put it in Spam, while it's there.
+    filtered: bool,
+    /// Whether its pictures from the internet show without asking, since
+    /// the reader always sees them from its sender.
+    pictures: bool,
     /// The version of how it's shown, for the page's address.
     version: u32,
+}
+
+/// What's known of the messages in a conversation, apart from the messages
+/// themselves.
+struct Marks {
+    failing: std::collections::HashSet<MessageId>,
+    filtered: std::collections::HashSet<MessageId>,
+    /// Senders the reader always sees pictures from, of the ones here.
+    pictures_from: std::collections::HashSet<String>,
 }
 
 /// Someone a sent message hasn't reached.
@@ -665,12 +687,7 @@ impl From<&Undelivered> for UndeliveredView {
 }
 
 impl MessageView {
-    fn new(
-        list: &List,
-        message: Message,
-        undelivered: &[Undelivered],
-        failing: &std::collections::HashSet<MessageId>,
-    ) -> Self {
+    fn new(list: &List, message: Message, undelivered: &[Undelivered], marks: &Marks) -> Self {
         let me = list.is_own(&message);
         let draft = message.mailboxes.contains(&list.drafts);
         let (reading, read) = match message.reading {
@@ -678,10 +695,19 @@ impl MessageView {
             Reading::Done(read) => ("done", *read),
             Reading::Failed => ("failed", Read::default()),
         };
+        let failed_checks = marks.failing.contains(&message.id);
+        let from = read.from.into_iter().next();
+        // Someone pretending to be a sender doesn't get their pictures
+        // shown, and nothing in Spam shows them without asking.
+        let pictures = !failed_checks
+            && !message.mailboxes.contains(&list.spam)
+            && from
+                .as_ref()
+                .is_some_and(|from| marks.pictures_from.contains(&from.address.to_lowercase()));
         Self {
             id: message.id,
             reading,
-            from: read.from.into_iter().next(),
+            from,
             to: read.to,
             cc: read.cc,
             bcc: read.bcc,
@@ -704,7 +730,11 @@ impl MessageView {
                 .filter(|one| one.message == message.id)
                 .map(UndeliveredView::from)
                 .collect(),
-            failed_checks: failing.contains(&message.id),
+            failed_checks,
+            // Once out of Spam, it's the person's word that counts.
+            filtered: marks.filtered.contains(&message.id)
+                && message.mailboxes.contains(&list.spam),
+            pictures,
             version: show::VERSION,
         }
     }
@@ -722,8 +752,13 @@ async fn conversation(
     let list = list(&state, me.user.id, &query.list).await?;
     let messages = state.store.conversation(me.user.id, id, list.view).await?;
     let undelivered = state.store.undelivered(me.user.id, id).await?;
-    let ids = messages.iter().map(|message| message.id).collect();
-    let failing = crate::incoming::failing(&state.store.db, ids).await?;
+    let ids: Vec<MessageId> = messages.iter().map(|message| message.id).collect();
+    let senders = crate::pictures::senders(&state.store.db, me.user.id).await?;
+    let marks = Marks {
+        failing: crate::incoming::failing(&state.store.db, ids.clone()).await?,
+        filtered: crate::spam::filtered(&state.store.db, ids).await?,
+        pictures_from: senders.into_iter().collect(),
+    };
     Ok(Json(OpenView {
         id,
         subject: messages
@@ -735,7 +770,7 @@ async fn conversation(
         inbox: list.in_inbox(&messages),
         messages: messages
             .into_iter()
-            .map(|message| MessageView::new(&list, message, &undelivered, &failing))
+            .map(|message| MessageView::new(&list, message, &undelivered, &marks))
             .collect(),
     }))
 }
@@ -811,6 +846,23 @@ async fn change(
         .store
         .change(me.user.id, list.view, chosen, change)
         .await?;
+    // What the person says is spam or not teaches their filter.
+    let learned = match change {
+        Change::Spam => Some((true, was.iter().map(|one| one.id).collect())),
+        Change::Restore | Change::Inbox | Change::Move(_) => Some((
+            false,
+            was.iter()
+                .filter(|one| one.mailboxes.contains(&list.spam))
+                .map(|one| one.id)
+                .collect(),
+        )),
+        _ => None,
+    };
+    if let Some((spam, ids)) = learned
+        && let Err(err) = crate::spam::learn(&state.store.db, me.user.id, ids, spam).await
+    {
+        tracing::warn!(%err, "couldn't teach the spam filter");
+    }
     Ok(Json(Undoable { was }))
 }
 
@@ -821,7 +873,12 @@ async fn undo(
     Authenticated(me): Authenticated,
     Json(undo): Json<Undoable>,
 ) -> Result<StatusCode, ApiError> {
+    let ids = undo.was.iter().map(|one| one.id).collect();
     state.store.undo(me.user.id, undo.was).await?;
+    // A mark taken back is forgotten.
+    if let Err(err) = crate::spam::settle(&state.store.db, me.user.id, ids).await {
+        tracing::warn!(%err, "couldn't teach the spam filter");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -918,16 +975,30 @@ details>summary{display:block;width:max-content;margin:8px 0;padding:0 8px;line-
 border-radius:8px;background:color-mix(in srgb,currentColor 12%,transparent);cursor:pointer}\
 details>summary::-webkit-details-marker{display:none}";
 
+#[derive(Deserialize)]
+struct PageQuery {
+    /// Shows pictures from the internet, through the server.
+    pictures: Option<String>,
+}
+
 /// `GET /messages/{id}/page`: a message's text as a page, for a frame in
-/// the web app. `?v=` is the message's `version`.
+/// the web app. `?v=` is the message's `version`, and `?pictures=1` shows
+/// its pictures from the internet.
 async fn page(
     State(state): State<MailState>,
     Authenticated(me): Authenticated,
     Path(id): Path<MessageId>,
+    Query(query): Query<PageQuery>,
     request: HeaderMap,
 ) -> Result<Response, ApiError> {
     let message = state.store.message(me.user.id, id).await?;
-    let (mut headers, known) = headers(&message, &format!("page{}", show::VERSION), &request);
+    let with_pictures = query.pictures.is_some();
+    let kind = format!(
+        "page{}{}",
+        show::VERSION,
+        if with_pictures { "p" } else { "" }
+    );
+    let (mut headers, known) = headers(&message, &kind, &request);
     headers.insert(
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(PAGE_POLICY),
@@ -939,15 +1010,15 @@ async fn page(
     if known.is_some() {
         return Ok((StatusCode::NOT_MODIFIED, headers).into_response());
     }
-    let answer = state.run(&message, &[show::COMMAND]).await?;
     let Shown {
         html,
         styled,
         blocked,
-    } = serde_json::from_slice(&answer).map_err(|err| {
-        tracing::warn!(%err, message = %id, "the sandbox answered with something else");
-        ApiError::server_problem()
-    })?;
+        remote,
+    } = state.shown(&message, with_pictures).await?;
+    if with_pictures {
+        state.pictures.keep_list(message.hash, remote);
+    }
     let class = if styled { "styled" } else { "plain" };
     let page = format!(
         "<!DOCTYPE html><html class=\"{class}\" data-blocked=\"{blocked}\"><head>\
@@ -955,6 +1026,60 @@ async fn page(
          <style>{PAGE_STYLE}</style></head><body>{html}</body></html>"
     );
     Ok((headers, page).into_response())
+}
+
+impl MailState {
+    /// A message written for a page, by the sandbox.
+    async fn shown(&self, message: &Message, with_pictures: bool) -> Result<Shown, ApiError> {
+        let args: &[&str] = match with_pictures {
+            true => &[show::COMMAND, show::WITH_PICTURES],
+            false => &[show::COMMAND],
+        };
+        let answer = self.run(message, args).await?;
+        serde_json::from_slice(&answer).map_err(|err| {
+            tracing::warn!(%err, message = %message.id, "the sandbox answered with something else");
+            ApiError::server_problem()
+        })
+    }
+}
+
+/// How long a browser keeps a picture from the internet.
+const PICTURE_CACHE: &str = "private, max-age=86400";
+
+/// `GET /messages/{id}/pictures/{place}`: one of a message's pictures from
+/// the internet, by its place in the message, fetched by the server.
+async fn picture(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Path((id, place)): Path<(MessageId, usize)>,
+) -> Result<Response, ApiError> {
+    let message = state.store.message(me.user.id, id).await?;
+    let addresses = match state.pictures.list(message.hash) {
+        Some(addresses) => addresses,
+        None => {
+            let shown = state.shown(&message, true).await?;
+            state.pictures.keep_list(message.hash, shown.remote)
+        }
+    };
+    let gone = || ApiError::new(StatusCode::NOT_FOUND, "That picture isn't there.");
+    let address = addresses.get(place).ok_or_else(gone)?;
+    let (kind, body) = match state.pictures.fetch(address).await {
+        Ok(found) => found,
+        Err(crate::pictures::Missing::Gone) => return Err(gone()),
+        Err(crate::pictures::Missing::Failed) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "The picture's server didn't answer.",
+            ));
+        }
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(kind));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(PICTURE_CACHE));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox"));
+    Ok((headers, body.as_ref().clone()).into_response())
 }
 
 /// `GET /messages/{id}/original`: the whole message, as it arrived.

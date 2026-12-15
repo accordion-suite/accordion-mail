@@ -26,7 +26,18 @@ pub const COMMAND: &str = "mail-show";
 
 /// Goes up when messages are written differently, so browsers fetch them
 /// again.
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
+
+/// The argument to [`COMMAND`] that shows pictures from the internet,
+/// through the server.
+pub const WITH_PICTURES: &str = "pictures";
+
+/// The argument to [`QUOTE_COMMAND`], after the name, for a forward, which
+/// keeps pictures from the internet where they are.
+pub const FORWARD: &str = "forward";
+
+/// The most pictures from the internet one message shows.
+const MAX_REMOTE: usize = 500;
 
 /// The most HTML one message shows.
 const MAX_PAGE: usize = 16 * 1024 * 1024;
@@ -41,16 +52,28 @@ pub struct Shown {
     pub html: String,
     /// Whether the sender chose colors.
     pub styled: bool,
-    /// How many pictures would have come from the internet.
+    /// How many pictures would have come from the internet, and haven't.
     pub blocked: u32,
+    /// The web addresses of the message's pictures from the internet, in
+    /// order. When they're shown, the page asks the server for each by its
+    /// place here, so the server only ever fetches addresses the message
+    /// has.
+    #[serde(default)]
+    pub remote: Vec<String>,
 }
 
-/// Writes a message's contents for a page. `None` if it's too broken to
-/// read, or too long to show.
-pub fn show(contents: &[u8]) -> Option<Shown> {
+/// Writes a message's contents for a page, with pictures from the internet
+/// shown through the server or left out. `None` if it's too broken to read,
+/// or too long to show.
+pub fn show(contents: &[u8], with_pictures: bool) -> Option<Shown> {
     let message = MessageParser::default().parse(contents)?;
     let mut pictures = Pictures {
         by_id: pictures_by_id(&message),
+        remote: if with_pictures {
+            Remote::Server
+        } else {
+            Remote::LeftOut
+        },
         ..Pictures::default()
     };
     write_body(&message, &mut pictures)
@@ -76,6 +99,11 @@ fn write_body(message: &Message<'_>, pictures: &mut Pictures) -> Option<Shown> {
             return None;
         }
     }
+    match pictures.remote {
+        Remote::LeftOut => shown.blocked = pictures.found.len() as u32,
+        Remote::Server => shown.remote = pictures.found.clone(),
+        Remote::Kept => {}
+    }
     Some(shown)
 }
 
@@ -95,13 +123,20 @@ pub struct Quoted {
 }
 
 /// Writes a message for quoting as `name`. It's as safe as one that's
-/// shown, though whoever gets it has their own copy written again.
-pub fn quote(contents: &[u8], name: &str) -> Option<Quoted> {
+/// shown, though whoever gets it has their own copy written again. A
+/// forward keeps pictures from the internet, as the sender wrote them; an
+/// answer leaves them out.
+pub fn quote(contents: &[u8], name: &str, forward: bool) -> Option<Quoted> {
     let message = MessageParser::default().parse(contents)?;
     let mut pictures = Pictures {
         by_id: pictures_by_id(&message),
         quoted: Some(name.to_owned()),
-        used: BTreeSet::new(),
+        remote: if forward {
+            Remote::Kept
+        } else {
+            Remote::LeftOut
+        },
+        ..Pictures::default()
     };
     let shown = write_body(&message, &mut pictures)?;
     let text: Vec<String> = message
@@ -132,6 +167,62 @@ struct Pictures {
     quoted: Option<String>,
     /// Which ones the quote shows.
     used: BTreeSet<u32>,
+    /// What happens to pictures from the internet.
+    remote: Remote,
+    /// Their addresses, in order.
+    found: Vec<String>,
+}
+
+/// What happens to a message's pictures from the internet.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Remote {
+    #[default]
+    LeftOut,
+    /// Shown from the server, which fetches them.
+    Server,
+    /// Left where they are, for a forward.
+    Kept,
+}
+
+impl Pictures {
+    /// Where the page asks for the picture at `address`, if it's one from
+    /// the internet that's shown.
+    fn remote(&mut self, address: &str) -> Option<String> {
+        let web = web_address(address)?;
+        let place = match self.found.iter().position(|known| *known == web) {
+            Some(place) => place,
+            None if self.found.len() < MAX_REMOTE => {
+                self.found.push(web.clone());
+                self.found.len() - 1
+            }
+            None => return None,
+        };
+        match self.remote {
+            Remote::LeftOut => None,
+            Remote::Kept => Some(web),
+            Remote::Server => Some(format!("pictures/{place}")),
+        }
+    }
+}
+
+/// `address` as a whole web address, if it's one: `http` or `https`, or
+/// starting with `//`, which a browser fetches with `https`.
+fn web_address(address: &str) -> Option<String> {
+    let address = address.trim();
+    if address.len() > 4096 || address.chars().any(|c| c.is_control() || c == ' ') {
+        return None;
+    }
+    let lower = address.to_ascii_lowercase();
+    let address = if lower.starts_with("//") {
+        format!("https:{address}")
+    } else if lower.starts_with("https://") || lower.starts_with("http://") {
+        address.to_owned()
+    } else {
+        return None;
+    };
+    // There's a name after the slashes.
+    let rest = &address[address.find("//")? + 2..];
+    (!rest.is_empty() && !rest.starts_with('/')).then_some(address)
 }
 
 impl Pictures {
@@ -483,10 +574,12 @@ fn open_tag(shown: &mut Shown, element: &Element, styled: bool, pictures: &mut P
             None if is_picture_data(address) => {
                 let _ = write!(attributes, " src=\"{}\"", escaped(address));
             }
+            None if let Some(remote) = pictures.remote(address) => {
+                let _ = write!(attributes, " src=\"{}\"", escaped(&remote));
+            }
             None => {
                 // What the sender wrote for when it isn't shown. One that's
                 // a pixel big only tells the sender it was opened.
-                shown.blocked += u32::from(address.contains("//"));
                 let alt = element.attr("alt").unwrap_or_default().trim();
                 if !alt.is_empty() {
                     let _ = write!(
@@ -1087,9 +1180,10 @@ fn escape_into(out: &mut String, text: &str) {
 
 /// Answers [`COMMAND`]: writes the contents of the message on standard input
 /// as JSON. Returns the exit code.
-pub fn main() -> i32 {
+pub fn main(mut args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    let with_pictures = args.next().is_some_and(|arg| arg == WITH_PICTURES);
     crate::message::answer(|contents| {
-        let shown = show(contents).ok_or("it can't be shown")?;
+        let shown = show(contents, with_pictures).ok_or("it can't be shown")?;
         Ok(serde_json::to_vec(&shown).expect("a page is JSON"))
     })
 }
@@ -1101,9 +1195,10 @@ pub fn quote_main(mut args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
         .next()
         .and_then(|name| name.into_string().ok())
         .filter(|name| name.len() == 32 && name.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let forward = args.next().is_some_and(|arg| arg == FORWARD);
     crate::message::answer(|contents| {
         let name = name.ok_or("the quote has no name")?;
-        let quoted = quote(contents, &name).ok_or("it can't be quoted")?;
+        let quoted = quote(contents, &name, forward).ok_or("it can't be quoted")?;
         Ok(serde_json::to_vec(&quoted).expect("a quote is JSON"))
     })
 }
@@ -1113,12 +1208,16 @@ mod tests {
     use super::*;
 
     fn html(body: &str) -> Shown {
-        show(format!("Content-Type: text/html; charset=utf-8\r\n\r\n{body}").as_bytes()).unwrap()
+        show(
+            format!("Content-Type: text/html; charset=utf-8\r\n\r\n{body}").as_bytes(),
+            false,
+        )
+        .unwrap()
     }
 
     fn text(headers: &str, body: &str) -> String {
         let message = format!("Content-Type: text/plain; charset=utf-8{headers}\r\n\r\n{body}");
-        show(message.as_bytes()).unwrap().html
+        show(message.as_bytes(), false).unwrap().html
     }
 
     /// Everything here tries to run or fetch something.
@@ -1260,6 +1359,7 @@ mod tests {
               --b\r\nContent-Type: text/html\r\n\r\n\
               <p><img src=\"cid:one%40x\" width=40><img src=\"cid:gone\"></p>\r\n\
               --b\r\nContent-Type: image/png\r\nContent-ID: <one@x>\r\n\r\nPNG\r\n--b--\r\n",
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -1352,7 +1452,7 @@ mod tests {
               <blockquote type=cite>Before</blockquote>\r\n\
               --b\r\nContent-Type: image/png\r\nContent-ID: <a@x>\r\n\r\na\r\n\
               --b\r\nContent-Type: image/png\r\nContent-ID: <b@x>\r\n\r\nb\r\n--b--\r\n";
-        let quoted = quote(message, name).unwrap();
+        let quoted = quote(message, name, false).unwrap();
         assert_eq!(quoted.pictures, [(2, format!("p2.{name}@accordion"))]);
         // Its styles stay in it, and nothing in it folds, runs, or fetches.
         assert_eq!(
@@ -1365,5 +1465,53 @@ mod tests {
             )
         );
         assert!(quoted.text.contains("Look"), "{}", quoted.text);
+        // A forward keeps the picture from the internet where it is.
+        let forwarded = quote(message, name, true).unwrap();
+        assert!(
+            forwarded
+                .html
+                .contains("<img src=\"https://example.com/t.gif\" alt=\"Logo\">"),
+            "{}",
+            forwarded.html
+        );
+    }
+
+    #[test]
+    fn shows_pictures_from_the_internet_through_the_server() {
+        let body = "<img src='https://a.example/1.png' alt='Logo' width=60>\
+                    <img src='//b.example/2.gif'><img src=' https://a.example/1.png '>\
+                    <img src='http://c.example/3'><img src='https:///nohost'>\
+                    <img src='javascript:alert(1)'><img src='ftp://d.example/4'>\
+                    <img src='https://e.example/a\"onerror=\"alert(1)'>";
+        let message = format!("Content-Type: text/html; charset=utf-8\r\n\r\n{body}");
+        let hidden = show(message.as_bytes(), false).unwrap();
+        assert_eq!(hidden.blocked, 4);
+        assert!(hidden.remote.is_empty());
+        assert!(!hidden.html.contains("<img"), "{}", hidden.html);
+
+        let shown = show(message.as_bytes(), true).unwrap();
+        // The same address twice is one picture, and only web addresses with
+        // a name count.
+        assert_eq!(
+            shown.remote,
+            [
+                "https://a.example/1.png",
+                "https://b.example/2.gif",
+                "http://c.example/3",
+                "https://e.example/a\"onerror=\"alert(1)",
+            ]
+        );
+        assert_eq!(shown.blocked, 0);
+        assert_eq!(
+            shown.html,
+            "<div><img src=\"pictures/0\" alt=\"Logo\" width=\"60\">\
+             <img src=\"pictures/1\"><img src=\"pictures/0\"><img src=\"pictures/2\">\
+             <img src=\"pictures/3\"></div>"
+        );
+        // Styles still fetch nothing.
+        let styled = "Content-Type: text/html\r\n\r\n<div style='background:url(https://a.example/p)'>a</div>";
+        let styled = show(styled.as_bytes(), true).unwrap();
+        assert!(styled.remote.is_empty());
+        assert!(!styled.html.contains("a.example"), "{}", styled.html);
     }
 }

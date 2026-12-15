@@ -542,6 +542,12 @@ async fn nobody_reaches_anyone_elses_mail() {
         ),
         (
             "GET",
+            format!("/messages/{message}/pictures/0"),
+            None,
+            "/messages/{id}/pictures/{place}",
+        ),
+        (
+            "GET",
             format!("/messages/{message}/original"),
             None,
             "/messages/{id}/original",
@@ -572,6 +578,10 @@ async fn nobody_reaches_anyone_elses_mail() {
         ("GET", "/conversations?in=inbox"),
         ("DELETE", "/trash"),
         ("DELETE", "/spam"),
+        ("GET", "/filter"),
+        ("DELETE", "/filter"),
+        ("GET", "/picture-senders"),
+        ("DELETE", "/picture-senders/alex@example.com"),
     ] {
         let (status, _, _) = server.send(None, method, path, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");

@@ -569,6 +569,7 @@ impl Session {
             recipients: mail.recipients,
             encrypted: self.encrypted.clone(),
             checks,
+            words: crate::spam::words(&message),
         };
         let mut channel = self.channel();
         FromReceiver::Deliver(envelope, message).write(&mut channel.stream)?;
@@ -934,10 +935,16 @@ async fn check(
     let Some(parsed) = AuthenticatedMessage::parse(message) else {
         return Checks {
             from_domain: None,
+            sender: None,
             verdict: Verdict::Unknown,
             results: format!("{host}; none"),
         };
     };
+    let sender = parsed
+        .from_addresses()
+        .first()
+        .map(|from| from.trim().trim_matches(['<', '>']).to_lowercase())
+        .filter(|from| from.contains('@') && from.len() <= 320);
     let from_domain = parsed
         .from_addresses()
         .first()
@@ -999,6 +1006,7 @@ async fn check(
         .to_string();
     Checks {
         from_domain,
+        sender,
         verdict,
         results,
     }

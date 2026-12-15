@@ -117,6 +117,9 @@ pub(crate) struct Envelope {
     /// The TLS version, when encrypted.
     pub encrypted: Option<String>,
     pub checks: Checks,
+    /// The message's words, as numbers, for the spam filter.
+    #[serde(default)]
+    pub words: Vec<u32>,
 }
 
 /// What checking where a message comes from found.
@@ -124,6 +127,9 @@ pub(crate) struct Envelope {
 pub(crate) struct Checks {
     /// The domain of the address in the message's From.
     pub from_domain: Option<String>,
+    /// That address, in lowercase.
+    #[serde(default)]
+    pub sender: Option<String>,
     pub verdict: Verdict,
     /// The `Authentication-Results` header's value.
     pub results: String,

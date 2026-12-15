@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use accordion_module::internet::{
-    Arrival, Connection, Encrypt, LookupError, MailServer, Published, Receiving, RecordsError,
+    Arrival, Connection, Encrypt, FetchError, Fetched, LookupError, MailServer, Published,
+    Receiving, RecordsError,
 };
 use accordion_module::{BoxFuture, Internet};
 use rustls::ServerConfig;
@@ -47,6 +48,10 @@ struct Inside {
     /// Names whose lookups fail for now.
     failing: Vec<String>,
     connections: Vec<IpAddr>,
+    /// What web addresses hold.
+    web: HashMap<String, Vec<u8>>,
+    /// The web addresses Accordion fetched, in order.
+    fetched: Vec<String>,
 }
 
 impl World {
@@ -129,6 +134,16 @@ impl World {
             }
         });
         post
+    }
+
+    /// Puts `contents` at a web address.
+    pub fn put_web(&self, address: &str, contents: &[u8]) {
+        self.change(|it| it.web.insert(address.to_owned(), contents.to_vec()));
+    }
+
+    /// The web addresses Accordion fetched, in order.
+    pub fn fetched(&self) -> Vec<String> {
+        self.change(|it| it.fetched.clone())
     }
 
     /// Whether Mail listens on port 25.
@@ -296,6 +311,20 @@ impl Internet for World {
             match port {
                 Some(port) => TcpStream::connect(("127.0.0.1", port)).await,
                 None => Err(io::ErrorKind::ConnectionRefused.into()),
+            }
+        })
+    }
+
+    fn fetch(&self, address: &str, max: usize) -> BoxFuture<Result<Fetched, FetchError>> {
+        let found = self.change(|it| {
+            it.fetched.push(address.to_owned());
+            it.web.get(address).cloned()
+        });
+        Box::pin(async move {
+            match found {
+                Some(body) if body.len() > max => Err(FetchError::TooBig),
+                Some(body) => Ok(Fetched { kind: None, body }),
+                None => Err(FetchError::Status(404)),
             }
         })
     }

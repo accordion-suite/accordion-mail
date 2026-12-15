@@ -37,6 +37,7 @@ use crate::addresses::{Addresses, Destination, Directory};
 use crate::bell::ring;
 use crate::frames::{Answer, Ask, Envelope, FromReceiver, Hello, ToReceiver, Verdict, head};
 use crate::smtp_in;
+use crate::spam::{self, MAX_WORDS};
 use crate::store::{Error, Insert, Role, Store, arrange, ensure_account, insert, role_id};
 
 pub(crate) const MIGRATION: Migration = Migration {
@@ -555,6 +556,8 @@ impl Session {
         }
         let verdict = envelope.checks.verdict;
         let from_domain = envelope.checks.from_domain.clone();
+        let sender = envelope.checks.sender.clone();
+        let words: Vec<u32> = envelope.words.iter().take(MAX_WORDS).copied().collect();
         let client = client.to_string();
         self.store
             .storage
@@ -572,14 +575,33 @@ impl Session {
                 )?;
                 let inbox = BTreeSet::from([role_id(tx, owner, Role::Inbox)?]);
                 arrange(tx, owner, id, &inbox, &BTreeSet::new())?;
-                if verdict == Verdict::Fail {
+                let filtered = verdict != Verdict::Fail
+                    && spam::is_spam(
+                        tx,
+                        owner,
+                        sender.as_deref(),
+                        verdict == Verdict::Pass,
+                        &words,
+                    )?;
+                if verdict == Verdict::Fail || filtered {
                     // Not spam puts it back in the Inbox.
                     let spam = BTreeSet::from([role_id(tx, owner, Role::Spam)?]);
                     arrange(tx, owner, id, &spam, &BTreeSet::new())?;
                 } else {
                     ring(tx, id)?;
                 }
-                note_arrival(tx, id, verdict, from_domain.as_deref(), &client)?;
+                note_arrival(
+                    tx,
+                    id,
+                    Arrived {
+                        verdict,
+                        from_domain: from_domain.as_deref(),
+                        sender: sender.as_deref(),
+                        client: &client,
+                        words: &words,
+                        filtered,
+                    },
+                )?;
                 Ok::<_, Error>(())
             })
             .await?;
@@ -662,20 +684,33 @@ fn printable(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn note_arrival(
-    tx: &Transaction<'_>,
-    id: MessageId,
+/// What's noted of a message from another server.
+struct Arrived<'a> {
     verdict: Verdict,
-    from_domain: Option<&str>,
-    client: &str,
-) -> Result<(), Error> {
+    from_domain: Option<&'a str>,
+    sender: Option<&'a str>,
+    client: &'a str,
+    words: &'a [u32],
+    filtered: bool,
+}
+
+fn note_arrival(tx: &Transaction<'_>, id: MessageId, arrived: Arrived<'_>) -> Result<(), Error> {
     tx.prepare_cached(concat!(
-        "INSERT INTO mail_arrivals (message_id, verdict, from_domain, client, arrived_at)
-         VALUES (?1, ?2, ?3, ?4, ",
+        "INSERT INTO mail_arrivals
+             (message_id, verdict, from_domain, client, sender, words, filtered, arrived_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ",
         sql_now!(),
         ")"
     ))?
-    .execute((id.as_uuid(), verdict.as_str(), from_domain, client))?;
+    .execute((
+        id.as_uuid(),
+        arrived.verdict.as_str(),
+        arrived.from_domain,
+        arrived.client,
+        arrived.sender,
+        spam::to_blob(arrived.words),
+        arrived.filtered,
+    ))?;
     Ok(())
 }
 

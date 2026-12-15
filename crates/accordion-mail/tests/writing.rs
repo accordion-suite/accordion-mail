@@ -622,3 +622,31 @@ async fn drafts_are_only_their_writers() {
     assert_eq!(people["people"][1]["me"], true);
     assert_eq!(people["hosts"], json!(["home.example.com"]));
 }
+
+#[tokio::test]
+async fn a_forward_keeps_pictures_from_the_internet_and_an_answer_leaves_them_out() {
+    let server = start().await;
+    let sam = server.sign_in(server.sam).await;
+    let theirs = server
+        .deliver(
+            server.sam,
+            "From: Seeds <news@example.org>\r\nSubject: Sale\r\nContent-Type: text/html\r\n\r\n\
+             <p><img src=\"https://cdn.example.org/seedlings.png\" alt=\"Seedlings\">Tomatoes.</p>",
+        )
+        .await;
+    for (how, kept) in [("forward", true), ("reply", false)] {
+        let mut draft = words(to(&[ALEX]), how, "See this");
+        draft["answers"] = json!({ "message": theirs, "how": how, "intro": "", "quote": true });
+        let (status, sent) = send(&server, &sam, draft).await;
+        assert!(status.is_success(), "{sent}");
+        let rows = list(&server, &sam, "sent").await;
+        let row = rows.iter().find(|row| row["subject"] == how).unwrap();
+        let opened = open(&server, &sam, "sent", &row["id"]).await;
+        let whole = original(&server, &sam, &opened["messages"][0]["id"]).await;
+        assert_eq!(
+            whole.contains("https://cdn.example.org/seedlings.png"),
+            kept,
+            "{how}: {whole}"
+        );
+    }
+}

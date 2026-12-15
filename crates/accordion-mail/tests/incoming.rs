@@ -640,3 +640,365 @@ async fn full_storage_asks_the_other_server_to_try_later() {
     let sam = server.sign_in(server.sam).await;
     listed(&server, &sam, "inbox", 1).await;
 }
+
+/// A message from example.org with pictures from the internet.
+fn newsletter(subject: &str) -> String {
+    format!(
+        "From: Seeds <news@example.org>\r\nTo: sam@example.com\r\nSubject: {subject}\r\n\
+         Date: Mon, 14 Dec 2026 10:00:00 +0800\r\nMessage-ID: <{subject}@example.org>\r\n\
+         Content-Type: text/html\r\n\r\n\
+         <p><img src=\"https://cdn.example.org/seedlings.png\" alt=\"Seedlings\">\
+         <img src=\"https://track.example.org/open.gif?u=sam\">\
+         <img src=\"https://cdn.example.org/page.html\">Forty kinds of tomato.</p>\r\n"
+    )
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+#[tokio::test]
+async fn pictures_from_the_internet_come_through_the_server_when_asked() {
+    let (world, server, _, org) = set_up().await;
+    world.put_web("https://cdn.example.org/seedlings.png", PNG);
+    world.put_web(
+        "https://track.example.org/open.gif?u=sam",
+        b"GIF89a\x01\0\x01\0",
+    );
+    world.put_web(
+        "https://cdn.example.org/page.html",
+        b"<script>alert(1)</script>",
+    );
+    let sam = server.sign_in(server.sam).await;
+    let alex = server.sign_in(server.alex).await;
+    let mut client = Client::connect(&world, ORG).await;
+    client.say("EHLO mx.example.org").await;
+    let said = client
+        .send(
+            "news@example.org",
+            &["sam@example.com"],
+            &org.signed(&newsletter("Seeds")),
+        )
+        .await;
+    assert!(said.last().unwrap().starts_with("250 "), "{said:?}");
+    let rows = listed(&server, &sam, "inbox", 1).await;
+    let (shown, _) = opened(&server, &sam, "inbox", &rows[0]).await;
+    assert_eq!(shown["pictures"], false);
+    let id = shown["id"].as_str().unwrap().to_owned();
+
+    // Hidden at first, and nothing fetched.
+    let page = |pictures: bool| {
+        let path = format!(
+            "/messages/{id}/page{}",
+            if pictures { "?pictures=1" } else { "" }
+        );
+        let (server, sam) = (&server, &sam);
+        async move {
+            let (status, _, bytes) = server.send(Some(sam), "GET", &path, None).await;
+            assert_eq!(status, StatusCode::OK);
+            String::from_utf8(bytes).unwrap()
+        }
+    };
+    let hidden = page(false).await;
+    assert!(hidden.contains("data-blocked=\"3\""), "{hidden}");
+    assert!(!hidden.contains("<img"), "{hidden}");
+    assert!(world.fetched().is_empty());
+
+    // Asked for, each comes from the server by its place in the message.
+    let shown_page = page(true).await;
+    assert!(
+        shown_page.contains("<img src=\"pictures/0\" alt=\"Seedlings\">"),
+        "{shown_page}"
+    );
+    assert!(!shown_page.contains("example.org/"), "{shown_page}");
+    let picture = |place: &str, who: &str| {
+        let path = format!("/messages/{id}/pictures/{place}");
+        let (server, who) = (&server, who.to_owned());
+        async move { server.send(Some(&who), "GET", &path, None).await }
+    };
+    let (status, headers, bytes) = picture("0", &sam).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "image/png");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(bytes, PNG);
+    assert_eq!(world.fetched(), ["https://cdn.example.org/seedlings.png"]);
+    // Opened again, it's kept rather than fetched again.
+    assert_eq!(picture("0", &sam).await.0, StatusCode::OK);
+    assert_eq!(world.fetched().len(), 1);
+    // Something that isn't a picture is never shown as one.
+    assert_eq!(picture("2", &sam).await.0, StatusCode::NOT_FOUND);
+    // Only the message's own addresses, and only the reader's messages.
+    assert_eq!(picture("3", &sam).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(picture("0", &alex).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(world.fetched().len(), 2);
+
+    // Always from this sender: shown without asking, until it's in Spam.
+    let add = json!({ "address": "News@Example.org" });
+    ok(&server, &sam, "POST", "/picture-senders", Some(add)).await;
+    let senders = ok(&server, &sam, "GET", "/picture-senders", None).await;
+    assert_eq!(senders, json!(["news@example.org"]));
+    let (shown, _) = opened(&server, &sam, "inbox", &rows[0]).await;
+    assert_eq!(shown["pictures"], true);
+    let change = json!({ "in": "inbox", "conversations": [rows[0]["id"]], "change": "spam" });
+    ok(&server, &sam, "POST", "/changes", Some(change)).await;
+    let (shown, _) = opened(&server, &sam, "spam", &rows[0]).await;
+    assert_eq!(shown["pictures"], false);
+    // Someone pretending to be the sender doesn't get their pictures shown,
+    // even once it's out of Spam.
+    let mut client = Client::connect(&world, STRANGER).await;
+    client.say("EHLO pretender.example").await;
+    client
+        .send(
+            "news@example.org",
+            &["sam@example.com"],
+            &newsletter("Fake"),
+        )
+        .await;
+    let fakes = listed(&server, &sam, "spam", 2).await;
+    let fake = fakes.iter().find(|row| row["subject"] == "Fake").unwrap();
+    let change = json!({ "in": "spam", "conversations": [fake["id"]], "change": "restore" });
+    ok(&server, &sam, "POST", "/changes", Some(change)).await;
+    let (shown, _) = opened(&server, &sam, "inbox", fake).await;
+    assert_eq!(shown["failed_checks"], true);
+    assert_eq!(shown["pictures"], false);
+    let bad = json!({ "address": "not an address" });
+    let (status, _) = server
+        .api(&sam, "POST", "/picture-senders", Some(bad))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    ok(
+        &server,
+        &sam,
+        "DELETE",
+        "/picture-senders/news@example.org",
+        None,
+    )
+    .await;
+    let senders = ok(&server, &sam, "GET", "/picture-senders", None).await;
+    assert_eq!(senders, json!([]));
+}
+
+/// Sends messages from example.org to Sam in one connection.
+async fn send_all(world: &World, org: &Org, letters: &[String]) {
+    let mut client = Client::connect(world, ORG).await;
+    client.say("EHLO mx.example.org").await;
+    for letter in letters {
+        let said = client
+            .send("lee@example.org", &["sam@example.com"], &org.signed(letter))
+            .await;
+        assert!(said.last().unwrap().starts_with("250 "), "{said:?}");
+    }
+    client.say("QUIT").await;
+}
+
+fn letter(subject: &str, text: &str) -> String {
+    format!(
+        "From: Lee <lee@example.org>\r\nTo: sam@example.com\r\nSubject: {subject}\r\n\
+         Date: Mon, 14 Dec 2026 10:00:00 +0800\r\nMessage-ID: <{subject}@example.org>\r\n\
+         \r\n{text}\r\n"
+    )
+}
+
+const PILLS: &str = "Cheap pills, best price, order now and claim your discount today. \
+                     Limited offer, unsubscribe never.";
+const GARDEN: &str = "Shall we plant the beans on Saturday? Bring the gloves and the \
+                      seedlings from the shed, and we'll have lunch after.";
+
+/// Teaches Sam's filter: ten messages reported as spam, and twenty taken
+/// out of Spam as good.
+async fn train(world: &World, server: &Server, sam: &str, org: &Org) {
+    let spam: Vec<String> = (0..10)
+        .map(|n| letter(&format!("Offer {n}"), PILLS))
+        .collect();
+    let good: Vec<String> = (0..20)
+        .map(|n| letter(&format!("Garden {n}"), GARDEN))
+        .collect();
+    send_all(world, org, &spam).await;
+    let rows = listed(server, sam, "inbox", 10).await;
+    let ids: Vec<&Value> = rows.iter().map(|row| &row["id"]).collect();
+    let change = json!({ "in": "inbox", "conversations": ids, "change": "spam" });
+    ok(server, sam, "POST", "/changes", Some(change)).await;
+    // Spam alone isn't enough to act on.
+    send_all(world, org, &[letter("Early offer", PILLS)]).await;
+    let rows = listed(server, sam, "inbox", 1).await;
+    let change = json!({ "in": "inbox", "conversations": [rows[0]["id"]], "change": "trash" });
+    ok(server, sam, "POST", "/changes", Some(change)).await;
+    send_all(world, org, &good).await;
+    let rows = listed(server, sam, "inbox", 20).await;
+    let ids: Vec<&Value> = rows.iter().map(|row| &row["id"]).collect();
+    let change = json!({ "in": "inbox", "conversations": ids.clone(), "change": "spam" });
+    ok(server, sam, "POST", "/changes", Some(change)).await;
+    let change = json!({ "in": "spam", "conversations": ids, "change": "restore" });
+    ok(server, sam, "POST", "/changes", Some(change)).await;
+}
+
+#[tokio::test]
+async fn the_spam_filter_learns_from_what_people_mark() {
+    let (world, server, _, org) = set_up().await;
+    let sam = server.sign_in(server.sam).await;
+    let filter = || async { ok(&server, &sam, "GET", "/filter", None).await };
+    assert_eq!(filter().await["ready"], false);
+
+    train(&world, &server, &sam, &org).await;
+    let learned = filter().await;
+    assert_eq!(
+        (learned["spam"].clone(), learned["good"].clone()),
+        (json!(10), json!(20))
+    );
+    assert_eq!(learned["ready"], true);
+
+    // Now it moves what looks like spam, and says so, and leaves the rest.
+    send_all(
+        &world,
+        &org,
+        &[
+            letter("Another offer", PILLS),
+            letter(
+                "Beans",
+                "Are the beans in? I'll bring the gloves on Saturday.",
+            ),
+        ],
+    )
+    .await;
+    let spam_rows = listed(&server, &sam, "spam", 11).await;
+    let caught = spam_rows
+        .iter()
+        .find(|row| row["subject"] == "Another offer")
+        .expect("in Spam");
+    let (shown, _) = opened(&server, &sam, "spam", caught).await;
+    assert_eq!(shown["filtered"], true);
+    assert_eq!(shown["failed_checks"], false);
+    let inbox = listed(&server, &sam, "inbox", 21).await;
+    assert!(inbox.iter().any(|row| row["subject"] == "Beans"));
+
+    // Not spam teaches it, and undoing a mark takes the lesson back.
+    let change = json!({ "in": "spam", "conversations": [caught["id"]], "change": "restore" });
+    let undo = ok(&server, &sam, "POST", "/changes", Some(change)).await;
+    assert_eq!(filter().await["good"], 21);
+    let (shown, _) = opened(&server, &sam, "inbox", caught).await;
+    assert_eq!(
+        shown["filtered"], false,
+        "out of Spam, it's the person's word"
+    );
+    ok(&server, &sam, "POST", "/changes/undo", Some(undo)).await;
+    let learned = filter().await;
+    assert_eq!(
+        (learned["spam"].clone(), learned["good"].clone()),
+        (json!(10), json!(20))
+    );
+
+    // Starting over forgets everything, so nothing more is moved.
+    ok(&server, &sam, "DELETE", "/filter", None).await;
+    let learned = filter().await;
+    assert_eq!(
+        (learned["spam"].clone(), learned["ready"].clone()),
+        (json!(0), json!(false))
+    );
+    let owner = server.sam;
+    let words: i64 = server
+        .services
+        .db
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT count(*) FROM mail_spam_words WHERE owner_id = ?1",
+                [owner.as_uuid()],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(words, 0, "nothing it learned stays");
+    send_all(&world, &org, &[letter("Yet another offer", PILLS)]).await;
+    let inbox = listed(&server, &sam, "inbox", 22).await;
+    assert!(
+        inbox
+            .iter()
+            .any(|row| row["subject"] == "Yet another offer")
+    );
+}
+
+#[tokio::test]
+async fn people_youve_written_to_are_never_filtered() {
+    let (world, server, _, org) = set_up().await;
+    let sam = server.sign_in(server.sam).await;
+    train(&world, &server, &sam, &org).await;
+    // Sam has written to Lee.
+    let owner = server.sam;
+    server
+        .services
+        .db
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO mail_known (owner_id, address, last_at) VALUES (?1, ?2, '2026-12-01')",
+                (owner.as_uuid(), "lee@example.org"),
+            )
+        })
+        .await
+        .unwrap();
+    send_all(&world, &org, &[letter("Offer from Lee", PILLS)]).await;
+    let inbox = listed(&server, &sam, "inbox", 21).await;
+    assert!(inbox.iter().any(|row| row["subject"] == "Offer from Lee"));
+}
+
+#[tokio::test]
+async fn mail_read_and_kept_for_a_week_is_learned_as_good() {
+    let (world, mut server, _, org) = set_up().await;
+    let sam = server.sign_in(server.sam).await;
+    send_all(
+        &world,
+        &org,
+        &[
+            letter("Kept", GARDEN),
+            letter("Never read", GARDEN),
+            letter("In Spam", GARDEN),
+            letter("Thrown away", GARDEN),
+        ],
+    )
+    .await;
+    let rows = listed(&server, &sam, "inbox", 4).await;
+    let id_of =
+        |subject: &str| rows.iter().find(|row| row["subject"] == subject).unwrap()["id"].clone();
+    let read = json!({
+        "in": "inbox",
+        "conversations": [id_of("Kept"), id_of("In Spam"), id_of("Thrown away")],
+        "change": "read"
+    });
+    ok(&server, &sam, "POST", "/changes", Some(read)).await;
+    let trash =
+        json!({ "in": "inbox", "conversations": [id_of("Thrown away")], "change": "trash" });
+    ok(&server, &sam, "POST", "/changes", Some(trash)).await;
+    let spam = json!({ "in": "inbox", "conversations": [id_of("In Spam")], "change": "spam" });
+    ok(&server, &sam, "POST", "/changes", Some(spam)).await;
+    // A week and a day later.
+    server
+        .services
+        .db
+        .write(|tx| {
+            tx.execute(
+                "UPDATE mail_arrivals SET arrived_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-8 days')",
+                (),
+            )
+        })
+        .await
+        .unwrap();
+    // One that came today, read, waits its week.
+    send_all(&world, &org, &[letter("Fresh", GARDEN)]).await;
+    let rows = listed(&server, &sam, "inbox", 3).await;
+    let fresh = rows.iter().find(|row| row["subject"] == "Fresh").unwrap();
+    let read = json!({ "in": "inbox", "conversations": [fresh["id"]], "change": "read" });
+    ok(&server, &sam, "POST", "/changes", Some(read)).await;
+    server.restart().await;
+    let sam = server.sign_in(server.sam).await;
+    for _ in 0..200 {
+        let learned = ok(&server, &sam, "GET", "/filter", None).await;
+        if learned["good"] != 0 {
+            // The one in Spam stays learned as spam, and the unread, the
+            // trashed, and the fresh one wait.
+            assert_eq!(
+                (learned["good"].clone(), learned["spam"].clone()),
+                (json!(1), json!(1))
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the kept message was never learned");
+}
