@@ -14,6 +14,8 @@ mod compose;
 mod conversations;
 mod domains;
 mod drafts;
+mod frames;
+mod incoming;
 mod maildir;
 pub mod message;
 mod outside;
@@ -23,6 +25,7 @@ mod search;
 pub mod show;
 mod sign;
 mod smtp;
+mod smtp_in;
 mod store;
 mod threads;
 mod words;
@@ -53,6 +56,7 @@ static MIGRATIONS: &[Migration] = &[
     words::MIGRATION,
     bell::MIGRATION,
     domains::MIGRATION,
+    incoming::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.
@@ -61,6 +65,7 @@ pub const COMMANDS: &[&str] = &[
     message::PART_COMMAND,
     show::COMMAND,
     show::QUOTE_COMMAND,
+    smtp_in::COMMAND,
     words::COMMAND,
 ];
 
@@ -73,6 +78,7 @@ pub fn answer(command: &OsStr, args: impl Iterator<Item = OsString>) -> Option<i
         message::PART_COMMAND => Some(message::part_main(args)),
         show::COMMAND => Some(show::main()),
         show::QUOTE_COMMAND => Some(show::quote_main(args)),
+        smtp_in::COMMAND => Some(smtp_in::main()),
         words::COMMAND => Some(words::main()),
         _ => None,
     }
@@ -112,17 +118,22 @@ impl Module for Mail {
             let store = Store::open(&services).await?;
             let maildir = maildir::Maildir::open(store.clone(), &services)?;
             let addresses = addresses::Addresses::new(&services);
-            let state = api::MailState::new(&services, store.clone(), addresses.clone());
+            let incoming = incoming::Incoming::new(store.clone(), &services, addresses.clone());
+            let ears = incoming.ears();
+            let state =
+                api::MailState::new(&services, store.clone(), addresses.clone(), ears.clone());
             let api = api::routes(state);
             if !domains::all(&services.db).await?.is_empty() {
-                // Other servers find this one by it.
+                // Other servers find this one by it, and send mail to it.
                 services.internet.publish(Some(addresses::SENDER));
+                ears.listen(true);
             }
             let outside = outside::Outside::new(store.clone(), &services, addresses.clone());
             let queue = queue::Queue::new(store.clone(), &services, addresses);
             let indexer = words::Indexer::new(store.clone(), &services);
             let reader = reader::Reader::new(store, &services);
-            let (stopped, delivering, sending, indexing, reading) = (
+            let (stopped, delivering, sending, indexing, reading, receiving) = (
+                stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
@@ -140,7 +151,8 @@ impl Module for Mail {
                         queue.run(delivering),
                         outside.run(sending),
                         indexer.run(indexing),
-                        reader.run(reading)
+                        reader.run(reading),
+                        incoming.run(receiving)
                     );
                 })),
             })

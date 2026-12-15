@@ -1,0 +1,642 @@
+//! Mail from other servers: the receiver in the sandbox, the checks of
+//! where mail comes from, and having a domain's mail come here.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use base64ct::{Base64, Encoding};
+use common::world::{HERE, World};
+use common::{Server, start_in};
+use mail_auth::crypto::Ed25519Key;
+use mail_auth::dkim::DkimSigner;
+use mail_auth::headers::HeaderWriter;
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+
+#[allow(deprecated)]
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+const SENDER: &str = "mail.home.example.com";
+/// Where example.org's mail server is.
+const ORG: &str = "203.0.113.5";
+/// Somewhere example.org's mail doesn't come from.
+const STRANGER: &str = "192.0.2.66";
+
+/// A world where example.org signs its mail, says which server sends it,
+/// and asks for mail that fails both to be refused.
+struct Org {
+    pkcs8: Vec<u8>,
+}
+
+impl Org {
+    fn new(world: &World) -> Self {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        let key = Ed25519KeyPair::from_pkcs8(&pkcs8).unwrap();
+        let public = Base64::encode_string(key.public_key().as_ref());
+        world.set_texts(
+            "sel._domainkey.example.org",
+            &[&format!("v=DKIM1; k=ed25519; p={public}")],
+        );
+        world.set_texts("example.org", &[&format!("v=spf1 ip4:{ORG} -all")]);
+        world.set_texts("_dmarc.example.org", &["v=DMARC1; p=reject"]);
+        Self { pkcs8 }
+    }
+
+    fn signed(&self, message: &str) -> String {
+        let key = Ed25519Key::from_pkcs8_der(&self.pkcs8).unwrap();
+        let signature = DkimSigner::from_key(key)
+            .domain("example.org")
+            .selector("sel")
+            .headers(["From", "To", "Subject", "Date", "Message-ID"])
+            .sign(message.as_bytes())
+            .unwrap();
+        format!("{}{message}", signature.to_header())
+    }
+}
+
+fn message(from: &str, to: &str, subject: &str) -> String {
+    format!(
+        "From: Lee <{from}>\r\nTo: {to}\r\nSubject: {subject}\r\n\
+         Date: Mon, 14 Dec 2026 10:00:00 +0800\r\nMessage-ID: <{subject}@example.org>\r\n\
+         \r\nHello from outside.\r\n"
+    )
+}
+
+async fn ok(server: &Server, bearer: &str, method: &str, path: &str, body: Option<Value>) -> Value {
+    let (status, answer) = server.api(bearer, method, path, body).await;
+    assert!(status.is_success(), "{method} {path}: {status} {answer}");
+    answer
+}
+
+/// A world with `example.com`, whose mail is at Google, and a server
+/// that has it, with everyone's addresses there.
+async fn set_up() -> (Arc<World>, Server, String, Org) {
+    let world = World::new();
+    world.manage("example.com");
+    world.set_texts("example.com", &["v=spf1 include:_spf.google.com ~all"]);
+    world.set_addresses(SENDER, &[HERE]);
+    world.mail_goes("example.com", &[(1, "aspmx.l.google.com")]);
+    let org = Org::new(&world);
+    let server = start_in(&world).await;
+    let bearer = server.sign_in(server.alex).await;
+    assert!(!world.listening(), "nothing to listen for yet");
+    ok(
+        &server,
+        &bearer,
+        "POST",
+        "/domains",
+        Some(json!({ "name": "example.com" })),
+    )
+    .await;
+    assert!(world.listening());
+    ok(
+        &server,
+        &bearer,
+        "POST",
+        "/domains/example.com/records",
+        None,
+    )
+    .await;
+    let path = "/domains/example.com/addresses";
+    let people = ok(&server, &bearer, "GET", path, None).await;
+    ok(&server, &bearer, "PUT", path, Some(people)).await;
+    (world, server, bearer, org)
+}
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+/// Another mail server's side of a connection.
+struct Client {
+    talk: BufReader<Box<dyn Stream>>,
+}
+
+impl Client {
+    async fn connect(world: &World, from: &str) -> Self {
+        let stream = world.arrive(from).await;
+        let mut client = Self {
+            talk: BufReader::new(Box::new(stream)),
+        };
+        assert!(client.reply().await.starts_with("220 "));
+        client
+    }
+
+    /// The next reply, all its lines.
+    async fn reply(&mut self) -> String {
+        let mut whole = String::new();
+        loop {
+            let mut line = String::new();
+            let read =
+                tokio::time::timeout(Duration::from_secs(20), self.talk.read_line(&mut line))
+                    .await
+                    .expect("an answer")
+                    .unwrap();
+            if read == 0 {
+                return whole;
+            }
+            whole.push_str(&line);
+            if line.as_bytes().get(3) != Some(&b'-') {
+                return whole;
+            }
+        }
+    }
+
+    async fn say(&mut self, line: &str) -> String {
+        self.talk
+            .write_all(format!("{line}\r\n").as_bytes())
+            .await
+            .unwrap();
+        self.talk.flush().await.unwrap();
+        self.reply().await
+    }
+
+    async fn encrypt(mut self) -> Self {
+        assert!(self.say("STARTTLS").await.starts_with("220 "));
+        let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Anyone))
+            .with_no_client_auth();
+        let stream = TlsConnector::from(Arc::new(config))
+            .connect(
+                ServerName::try_from("mail.home.example.com").unwrap(),
+                self.talk.into_inner(),
+            )
+            .await
+            .unwrap();
+        Self {
+            talk: BufReader::new(Box::new(stream)),
+        }
+    }
+
+    /// Sends a whole message, and returns what the server said at its end.
+    async fn send(&mut self, from: &str, to: &[&str], message: &str) -> Vec<String> {
+        let mut said = vec![self.say(&format!("MAIL FROM:<{from}>")).await];
+        for to in to {
+            said.push(self.say(&format!("RCPT TO:<{to}>")).await);
+        }
+        let data = self.say("DATA").await;
+        if !data.starts_with("354") {
+            said.push(data);
+            return said;
+        }
+        let mut body = String::new();
+        for line in message.split_inclusive("\r\n") {
+            if line.starts_with('.') {
+                body.push('.');
+            }
+            body.push_str(line);
+        }
+        body.push_str(".\r\n");
+        self.talk.write_all(body.as_bytes()).await.unwrap();
+        self.talk.flush().await.unwrap();
+        said.push(self.reply().await);
+        said
+    }
+}
+
+/// Trusts any certificate, as mail servers do.
+#[derive(Debug)]
+struct Anyone;
+
+impl ServerCertVerifier for Anyone {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// The conversations in a list, once there are `count`.
+async fn listed(server: &Server, bearer: &str, list: &str, count: usize) -> Vec<Value> {
+    for _ in 0..200 {
+        let found = ok(
+            server,
+            bearer,
+            "GET",
+            &format!("/conversations?in={list}"),
+            None,
+        )
+        .await;
+        let found = found["conversations"].as_array().unwrap().clone();
+        if found.len() == count && found.iter().all(|one| one["preview"] != "") {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{list} never had {count}");
+}
+
+/// A conversation's last message, as its list opens it, and its original.
+async fn opened(server: &Server, bearer: &str, list: &str, row: &Value) -> (Value, String) {
+    let path = format!("/conversations/{}?in={list}", row["id"].as_str().unwrap());
+    let opened = ok(server, bearer, "GET", &path, None).await;
+    let last = opened["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    let path = format!("/messages/{}/original", last["id"].as_str().unwrap());
+    let (_, _, bytes) = server.send(Some(bearer), "GET", &path, None).await;
+    (last, String::from_utf8(bytes).unwrap())
+}
+
+#[tokio::test]
+async fn takes_signed_mail_for_people_here_over_encryption() {
+    let (world, server, _, org) = set_up().await;
+    let sam = server.sign_in(server.sam).await;
+    let mut client = Client::connect(&world, ORG).await;
+    let hello = client.say("EHLO mx.example.org").await;
+    assert!(hello.contains("STARTTLS"), "{hello}");
+    assert!(hello.contains("SIZE 52428800"), "{hello}");
+    let mut client = client.encrypt().await;
+    let hello = client.say("EHLO mx.example.org").await;
+    assert!(!hello.contains("STARTTLS"), "{hello}");
+
+    let letter = org.signed(&message("lee@example.org", "sam@example.com", "Hello"));
+    let said = client
+        .send(
+            "lee@example.org",
+            &["sam@example.com", "nobody@elsewhere.example"],
+            &letter,
+        )
+        .await;
+    assert!(said[1].starts_with("250 "), "{said:?}");
+    assert!(said[2].starts_with("550 5.7.1"), "no relaying: {said:?}");
+    assert!(said[3].starts_with("250 "), "{said:?}");
+    assert!(client.say("QUIT").await.starts_with("221"));
+
+    let rows = listed(&server, &sam, "inbox", 1).await;
+    let (shown, original) = opened(&server, &sam, "inbox", &rows[0]).await;
+    assert_eq!(shown["failed_checks"], false);
+    assert!(
+        original.starts_with("Received: from mx.example.org ([203.0.113.5])"),
+        "{original}"
+    );
+    assert!(original.contains("with ESMTPS (TLSv1.3)"), "{original}");
+    assert!(original.contains("dkim=pass"), "{original}");
+    assert!(original.contains("spf=pass"), "{original}");
+    assert!(original.contains("dmarc=pass"), "{original}");
+    assert!(original.ends_with(&letter), "kept as it came");
+    assert!(
+        original.split("\r\n").all(|line| !line.contains('\n')),
+        "every line the server adds ends in CRLF: {original:?}"
+    );
+}
+
+#[tokio::test]
+async fn mail_that_fails_the_checks_goes_to_spam_with_a_warning() {
+    let (world, server, _, _) = set_up().await;
+    let sam = server.sign_in(server.sam).await;
+    let mut client = Client::connect(&world, STRANGER).await;
+    client.say("EHLO pretender.example").await;
+    let said = client
+        .send(
+            "lee@example.org",
+            &["sam@example.com"],
+            &message("lee@example.org", "sam@example.com", "Urgent"),
+        )
+        .await;
+    assert!(said.last().unwrap().starts_with("250 "), "{said:?}");
+
+    let rows = listed(&server, &sam, "spam", 1).await;
+    let (shown, original) = opened(&server, &sam, "spam", &rows[0]).await;
+    assert_eq!(shown["failed_checks"], true);
+    assert!(original.contains("dmarc=fail"), "{original}");
+    assert!(listed(&server, &sam, "inbox", 0).await.is_empty());
+
+    // Not spam puts it in the Inbox.
+    let change = json!({ "in": "spam", "conversations": [rows[0]["id"]], "change": "restore" });
+    ok(&server, &sam, "POST", "/changes", Some(change)).await;
+    listed(&server, &sam, "inbox", 1).await;
+}
+
+#[tokio::test]
+async fn mail_pretending_to_be_from_here_is_refused() {
+    let (world, server, _, _) = set_up().await;
+    let mut client = Client::connect(&world, STRANGER).await;
+    client.say("EHLO pretender.example").await;
+    let said = client
+        .send(
+            "alex@example.com",
+            &["sam@example.com"],
+            &message("alex@example.com", "sam@example.com", "Pay this"),
+        )
+        .await;
+    assert!(said.last().unwrap().starts_with("550 5.7.1"), "{said:?}");
+    let sam = server.sign_in(server.sam).await;
+    assert!(listed(&server, &sam, "spam", 0).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_message_sent_again_is_kept_once() {
+    let (world, server, _, org) = set_up().await;
+    let sam = server.sign_in(server.sam).await;
+    let letter = org.signed(&message("lee@example.org", "sam@example.com", "Twice"));
+    for _ in 0..2 {
+        let mut client = Client::connect(&world, ORG).await;
+        client.say("EHLO mx.example.org").await;
+        let said = client
+            .send("lee@example.org", &["sam@example.com"], &letter)
+            .await;
+        assert!(said.last().unwrap().starts_with("250 "), "{said:?}");
+    }
+    listed(&server, &sam, "inbox", 1).await;
+    let count: i64 = server
+        .services
+        .db
+        .read(|conn| conn.query_row("SELECT count(*) FROM mail_arrivals", [], |row| row.get(0)))
+        .await
+        .map_err(|err: accordion_core::db::rusqlite::Error| err)
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn postmaster_reaches_the_owner_and_nobody_else_is_made_up() {
+    let (world, server, bearer, org) = set_up().await;
+    let mut client = Client::connect(&world, ORG).await;
+    client.say("EHLO mx.example.org").await;
+    // Mail for example.com still goes to Google, so someone there may have
+    // an address this server doesn't know.
+    let said = client
+        .send(
+            "lee@example.org",
+            &["postmaster@example.com", "jo@example.com"],
+            &org.signed(&message("lee@example.org", "postmaster@example.com", "Hi")),
+        )
+        .await;
+    assert!(said[1].starts_with("250 "), "{said:?}");
+    assert!(said[2].starts_with("550 5.7.1"), "{said:?}");
+    listed(&server, &bearer, "inbox", 1).await;
+
+    // Once its mail comes here, an address nobody has is nobody's.
+    ok(
+        &server,
+        &bearer,
+        "POST",
+        "/domains/example.com/receiving",
+        None,
+    )
+    .await;
+    let said = client.say("MAIL FROM:<lee@example.org>").await;
+    assert!(said.starts_with("250"));
+    let said = client.say("RCPT TO:<jo@example.com>").await;
+    assert!(said.starts_with("550 5.1.1"), "{said}");
+}
+
+#[tokio::test]
+async fn receiving_changes_the_mx_records_and_puts_them_back() {
+    let (world, server, bearer, _) = set_up().await;
+    let path = "/domains/example.com/receiving";
+    let status = ok(&server, &bearer, "GET", path, None).await;
+    assert_eq!(status["seen"], false);
+    assert_eq!(status["managed"], true);
+    assert_eq!(status["mail_servers"][0]["service"], "Google");
+    assert_eq!(status["port"], 25);
+
+    let status = ok(&server, &bearer, "POST", path, None).await;
+    assert_eq!(status["seen"], true, "{status}");
+    assert!(status["receiving_since"].is_string());
+    let status = ok(&server, &bearer, "DELETE", path, None).await;
+    assert_eq!(status["seen"], false);
+    assert_eq!(status["mail_servers"][0]["host"], "aspmx.l.google.com");
+
+    // Taking the domain out puts them back too.
+    ok(&server, &bearer, "POST", path, None).await;
+    ok(&server, &bearer, "DELETE", "/domains/example.com", None).await;
+    let servers = ok_lookup(&world, "example.com").await;
+    assert_eq!(servers, ["aspmx.l.google.com"]);
+    assert!(!world.listening(), "nothing to listen for any more");
+}
+
+async fn ok_lookup(world: &World, domain: &str) -> Vec<String> {
+    use accordion_module::Internet;
+    world
+        .mail_servers(domain)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|server| server.host)
+        .collect()
+}
+
+#[tokio::test]
+async fn by_hand_receiving_waits_until_the_records_say_so() {
+    let world = World::new();
+    world.set_addresses(SENDER, &[HERE]);
+    world.mail_goes("example.net", &[(5, "mx.provider.example")]);
+    let server = start_in(&world).await;
+    let bearer = server.sign_in(server.alex).await;
+    ok(
+        &server,
+        &bearer,
+        "POST",
+        "/domains",
+        Some(json!({ "name": "example.net" })),
+    )
+    .await;
+    let key = ok(&server, &bearer, "GET", "/domains/example.net", None).await;
+    for record in key["records"].as_array().unwrap() {
+        let (name, value) = (
+            record["name"].as_str().unwrap(),
+            record["value"].as_str().unwrap(),
+        );
+        world.set_texts(name, &[value]);
+    }
+    let path = "/domains/example.net/addresses";
+    let people = ok(&server, &bearer, "GET", path, None).await;
+    ok(&server, &bearer, "PUT", path, Some(people)).await;
+
+    let path = "/domains/example.net/receiving";
+    let (status, said) = server.api(&bearer, "POST", path, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    world.mail_goes("example.net", &[(10, SENDER)]);
+    let status = ok(&server, &bearer, "POST", path, None).await;
+    assert_eq!(status["managed"], false);
+    assert_eq!(status["seen"], true);
+}
+
+#[tokio::test]
+async fn a_test_address_says_when_mail_gets_in() {
+    let (world, server, bearer, org) = set_up().await;
+    let test = ok(
+        &server,
+        &bearer,
+        "POST",
+        "/domains/example.com/receiving/test",
+        None,
+    )
+    .await;
+    let address = test["address"].as_str().unwrap();
+    assert!(address.starts_with("test-") && address.ends_with("@mail.home.example.com"));
+    let path = format!(
+        "/domains/example.com/receiving/test/{}",
+        test["token"].as_str().unwrap()
+    );
+    assert_eq!(
+        ok(&server, &bearer, "GET", &path, None).await["arrived"],
+        Value::Null
+    );
+
+    let mut client = Client::connect(&world, ORG).await;
+    client.say("EHLO mx.example.org").await;
+    let said = client
+        .send(
+            "lee@example.org",
+            &["test-wrong@mail.home.example.com"],
+            "Subject: x\r\n\r\nx\r\n",
+        )
+        .await;
+    assert!(said[1].starts_with("550"), "{said:?}");
+    // The token works only at the server's own mail name.
+    let token = test["token"].as_str().unwrap();
+    let said = client
+        .send(
+            "lee@example.org",
+            &[&format!("test-{token}@example.com")],
+            "Subject: x\r\n\r\nx\r\n",
+        )
+        .await;
+    assert!(said[1].starts_with("550"), "{said:?}");
+    let said = client
+        .send(
+            "lee@example.org",
+            &[address],
+            &org.signed(&message("lee@example.org", address, "Test")),
+        )
+        .await;
+    assert!(said.last().unwrap().starts_with("250"), "{said:?}");
+    let arrived = ok(&server, &bearer, "GET", &path, None).await;
+    assert_eq!(arrived["arrived"]["sender"], "lee@example.org");
+    assert_eq!(arrived["arrived"]["verdict"], "pass");
+    assert_eq!(arrived["arrived"]["encrypted"], false);
+    // Nobody's mailbox has it.
+    listed(&server, &bearer, "inbox", 0).await;
+}
+
+#[tokio::test]
+async fn commands_slipped_in_before_encryption_are_never_read() {
+    let (world, _server, _, _) = set_up().await;
+    let mut client = Client::connect(&world, ORG).await;
+    client.say("EHLO mx.example.org").await;
+    client
+        .talk
+        .write_all(b"STARTTLS\r\nRCPT TO:<sam@example.com>\r\n")
+        .await
+        .unwrap();
+    let said = client.reply().await;
+    assert!(said.starts_with("421 "), "{said}");
+}
+
+#[tokio::test]
+async fn a_lone_line_feed_cant_start_another_message() {
+    let (world, server, _, _) = set_up().await;
+    let sam = server.sign_in(server.sam).await;
+    let mut client = Client::connect(&world, STRANGER).await;
+    client.say("EHLO mx.example.org").await;
+    let smuggled = "From: lee@example.org\r\nSubject: One\r\n\r\nHi\n.\nMAIL FROM:<alex@example.com>\nRCPT TO:<sam@example.com>\nDATA\nFrom: alex@example.com\r\nSubject: Two\r\n";
+    let said = client
+        .send("lee@example.org", &["sam@example.com"], smuggled)
+        .await;
+    assert!(said.last().unwrap().starts_with("250"), "{said:?}");
+    assert!(client.say("NOOP").await.starts_with("250"));
+    // It failed the checks, so it's in Spam, and alone.
+    let (_, original) = opened(
+        &server,
+        &sam,
+        "spam",
+        &listed(&server, &sam, "spam", 1).await[0],
+    )
+    .await;
+    assert!(
+        original.contains("Hi\n.\nMAIL FROM:<alex@example.com>"),
+        "{original}"
+    );
+    assert!(listed(&server, &sam, "all", 0).await.is_empty());
+}
+
+#[tokio::test]
+async fn too_many_connections_from_one_place_wait() {
+    let (world, _server, _, _) = set_up().await;
+    let mut open = Vec::new();
+    for _ in 0..3 {
+        open.push(Client::connect(&world, STRANGER).await);
+    }
+    let stream: TcpStream = world.arrive(STRANGER).await;
+    let mut fourth = BufReader::new(stream);
+    let mut line = String::new();
+    fourth.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("421 "), "{line}");
+    // Another place still gets in.
+    Client::connect(&world, ORG).await;
+}
+
+#[tokio::test]
+async fn full_storage_asks_the_other_server_to_try_later() {
+    let (world, server, _, org) = set_up().await;
+    let storage = &server.services.storage;
+    storage.set_quota(server.sam, Some(100)).await.unwrap();
+    let letter = org.signed(&message("lee@example.org", "sam@example.com", "Later"));
+    let mut client = Client::connect(&world, ORG).await;
+    client.say("EHLO mx.example.org").await;
+    let said = client
+        .send("lee@example.org", &["sam@example.com"], &letter)
+        .await;
+    assert!(said.last().unwrap().starts_with("452 4.2.2"), "{said:?}");
+
+    // Once there's room, the same message comes again and stays.
+    storage.set_quota(server.sam, None).await.unwrap();
+    let said = client
+        .send("lee@example.org", &["sam@example.com"], &letter)
+        .await;
+    assert!(said.last().unwrap().starts_with("250 "), "{said:?}");
+    let sam = server.sign_in(server.sam).await;
+    listed(&server, &sam, "inbox", 1).await;
+}

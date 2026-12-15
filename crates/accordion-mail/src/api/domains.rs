@@ -50,7 +50,7 @@ const TRY_FOR: Duration = Duration::from_secs(20);
 /// browsers and people give up.
 const TEST_FOR: Duration = Duration::from_secs(90);
 
-fn admins_only(me: &SignedIn) -> Result<(), ApiError> {
+pub(super) fn admins_only(me: &SignedIn) -> Result<(), ApiError> {
     if me.user.role.is_admin() {
         return Ok(());
     }
@@ -87,7 +87,7 @@ impl MailState {
         })
     }
 
-    async fn record(&self, me: &SignedIn, domain: &str, change: &str) {
+    pub(super) async fn record(&self, me: &SignedIn, domain: &str, change: &str) {
         tracing::info!(user = %me.user.id, %domain, "changed a mail domain: {change}");
         let event = NewEvent::new(Action::MailChanged)
             .details(serde_json::json!({ "domain": domain, "change": change }));
@@ -180,6 +180,7 @@ async fn add(
     domains::add(&state.store.db, &name, key).await?;
     // The records name this server, so its address has to be there too.
     state.internet.publish(Some(SENDER));
+    state.ears.listen(true);
     state.record(&me, &name, "added").await;
     let domain = state.domain(&name).await?;
     Ok((
@@ -292,6 +293,7 @@ async fn remove(
     domains::remove(&state.store.db, &name).await?;
     if domains::all(&state.store.db).await?.is_empty() {
         state.internet.publish(None);
+        state.ears.listen(false);
     }
     state.store.leaving.notify_one();
     state.record(&me, &name, "removed").await;

@@ -17,7 +17,7 @@ use accordion_core::db::rusqlite::{self, OptionalExtension, Row, Transaction};
 use accordion_core::db::{Database, Migration};
 use accordion_core::sql_now;
 use accordion_module::Internet;
-use accordion_module::internet::{LookupError, RecordsError};
+use accordion_module::internet::{LookupError, MailServer, RecordsError};
 use serde::{Deserialize, Serialize};
 
 use crate::sign::DomainKey;
@@ -103,6 +103,10 @@ pub(crate) struct Domain {
     pub main: bool,
     pub key: DomainKey,
     pub last_sent_at: Option<String>,
+    /// Since when its MX records send its mail here.
+    pub receiving_at: Option<String>,
+    /// The MX records it had before, to put back.
+    pub mail_servers_before: Vec<(u16, String)>,
     made: Made,
 }
 
@@ -149,11 +153,16 @@ fn domain_from(row: &Row<'_>) -> rusqlite::Result<Domain> {
         },
         made: serde_json::from_str(&made).unwrap_or_default(),
         last_sent_at: row.get(7)?,
+        receiving_at: row.get(8)?,
+        mail_servers_before: row
+            .get::<_, Option<String>>(9)?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
     })
 }
 
-const COLUMNS: &str =
-    "name, turned_on, main, selector, private_key, public_key, made, last_sent_at";
+const COLUMNS: &str = "name, turned_on, main, selector, private_key, public_key, made, \
+                       last_sent_at, receiving_at, mail_servers_before";
 
 /// Every domain, the main one first.
 pub(crate) async fn all(db: &Database) -> Result<Vec<Domain>, Error> {
@@ -264,6 +273,35 @@ pub(crate) async fn make_main(db: &Database, name: &str) -> Result<bool, Error> 
     })
     .await
     .map_err(|err: accordion_core::db::Error| Error::from(err))
+}
+
+/// Notes that a domain's mail comes here now, with the MX records it had
+/// before, or that it doesn't.
+pub(crate) async fn set_receiving(
+    db: &Database,
+    name: &str,
+    before: Option<Vec<(u16, String)>>,
+) -> Result<(), Error> {
+    let name = name.to_owned();
+    let before = before.map(|before| serde_json::to_string(&before).unwrap_or_default());
+    db.write(move |tx| match before {
+        Some(before) => tx.execute(
+            concat!(
+                "UPDATE mail_domains SET receiving_at = coalesce(receiving_at, ",
+                sql_now!(),
+                "), mail_servers_before = coalesce(mail_servers_before, ?2) WHERE name = ?1"
+            ),
+            (&name, before),
+        ),
+        None => tx.execute(
+            "UPDATE mail_domains SET receiving_at = NULL, mail_servers_before = NULL
+                 WHERE name = ?1",
+            [&name],
+        ),
+    })
+    .await
+    .map_err(Error::from)?;
+    Ok(())
 }
 
 // Records.
@@ -437,6 +475,9 @@ impl Domain {
         internet: &dyn Internet,
         sender: &str,
     ) -> Result<(), RecordsError> {
+        if self.receiving_at.is_some() {
+            self.send_mail_back(internet, sender).await?;
+        }
         let before = internet.records(&self.name).await?;
         let after: Vec<String> = before
             .iter()
@@ -458,6 +499,33 @@ impl Domain {
             internet.set_records(&policy, Vec::new()).await?;
         }
         Ok(())
+    }
+}
+
+impl Domain {
+    /// Puts back the MX records the domain had before its mail came here,
+    /// unless someone has changed them since.
+    pub(crate) async fn send_mail_back(
+        &self,
+        internet: &dyn Internet,
+        sender: &str,
+    ) -> Result<(), RecordsError> {
+        let now = internet.mail_records(&self.name).await?;
+        if !now
+            .iter()
+            .any(|server| server.host.eq_ignore_ascii_case(sender))
+        {
+            return Ok(());
+        }
+        let before = self
+            .mail_servers_before
+            .iter()
+            .map(|(preference, host)| MailServer {
+                preference: *preference,
+                host: host.clone(),
+            })
+            .collect();
+        internet.set_mail_records(&self.name, before).await
     }
 }
 

@@ -8,13 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use accordion_module::internet::{LookupError, MailServer, Published, RecordsError};
+use accordion_module::internet::{
+    Arrival, Connection, Encrypt, LookupError, MailServer, Published, Receiving, RecordsError,
+};
 use accordion_module::{BoxFuture, Internet};
 use rustls::ServerConfig;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 
 /// Where this server says it is.
@@ -24,6 +26,9 @@ pub const HERE: &str = "198.51.100.20";
 pub struct World {
     inside: Mutex<Inside>,
     published: watch::Sender<Published>,
+    /// Where connections to port 25 go, while Mail listens.
+    arrivals: Mutex<Option<mpsc::Sender<Arrival>>>,
+    receiving: watch::Sender<Receiving>,
 }
 
 #[derive(Default)]
@@ -126,6 +131,40 @@ impl World {
         post
     }
 
+    /// Whether Mail listens on port 25.
+    pub fn listening(&self) -> bool {
+        self.arrivals.lock().unwrap().is_some()
+    }
+
+    /// Connects to this server's port 25 from `address`, as another mail
+    /// server does, and returns the connection.
+    pub async fn arrive(&self, address: &str) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let encrypt: Encrypt = Arc::new(|stream: TcpStream| {
+            Box::pin(async move {
+                let secured = TlsAcceptor::from(certificate()).accept(stream).await?;
+                let secured: Box<dyn Connection> = Box::new(secured);
+                Ok((secured, "TLSv1.3".to_owned()))
+            })
+        });
+        let arrivals = self.arrivals.lock().unwrap().clone();
+        let arrival = Arrival {
+            stream,
+            from: SocketAddr::new(address.parse().unwrap(), 41000),
+            encrypt: Some(encrypt),
+        };
+        arrivals
+            .expect("Mail is listening")
+            .send(arrival)
+            .await
+            .unwrap();
+        client
+    }
+
     /// Every address connected to, in order.
     pub fn connections(&self) -> Vec<IpAddr> {
         self.change(|it| it.connections.clone())
@@ -191,8 +230,50 @@ impl Internet for World {
         })
     }
 
+    fn lookup_texts(&self, name: &str) -> BoxFuture<Result<Vec<String>, LookupError>> {
+        self.look(name, |it| it.texts.get(name).cloned())
+    }
+
     fn mail_servers(&self, domain: &str) -> BoxFuture<Result<Vec<MailServer>, LookupError>> {
         self.look(domain, |it| it.mail_servers.get(domain).cloned())
+    }
+
+    fn mail_servers_now(&self, domain: &str) -> BoxFuture<Result<Vec<MailServer>, LookupError>> {
+        self.mail_servers(domain)
+    }
+
+    fn mail_records(&self, domain: &str) -> BoxFuture<Result<Vec<MailServer>, RecordsError>> {
+        let found = self.change(|it| match it.managed.iter().any(|one| one == domain) {
+            true => Ok(it.mail_servers.get(domain).cloned().unwrap_or_default()),
+            false => Err(RecordsError::NotManaged),
+        });
+        Box::pin(async move { found })
+    }
+
+    fn set_mail_records(
+        &self,
+        domain: &str,
+        servers: Vec<MailServer>,
+    ) -> BoxFuture<Result<(), RecordsError>> {
+        self.change(|it| match servers.is_empty() {
+            true => it.mail_servers.remove(domain),
+            false => it.mail_servers.insert(domain.to_owned(), servers),
+        });
+        Box::pin(async { Ok(()) })
+    }
+
+    fn receive(&self, arrivals: Option<mpsc::Sender<Arrival>>) {
+        let port = arrivals.as_ref().map(|_| 25);
+        *self.arrivals.lock().unwrap() = arrivals;
+        self.receiving.send_replace(Receiving {
+            port,
+            forwarded: port.map(|_| true),
+            problem: None,
+        });
+    }
+
+    fn receiving(&self) -> watch::Receiver<Receiving> {
+        self.receiving.subscribe()
     }
 
     fn addresses(&self, host: &str) -> BoxFuture<Result<Vec<IpAddr>, LookupError>> {

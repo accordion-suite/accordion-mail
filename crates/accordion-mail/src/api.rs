@@ -7,6 +7,7 @@
 
 mod bell;
 mod domains;
+mod receiving;
 mod writing;
 
 use std::collections::BTreeSet;
@@ -60,6 +61,8 @@ pub(crate) struct MailState {
     pub events: Events,
     pub internet: Arc<dyn Internet>,
     pub reads: Arc<Semaphore>,
+    /// Listens for mail while there's a domain.
+    pub ears: crate::incoming::Ears,
 }
 
 impl MailState {
@@ -67,6 +70,7 @@ impl MailState {
         services: &accordion_module::Services,
         store: Store,
         addresses: Addresses,
+        ears: crate::incoming::Ears,
     ) -> Self {
         Self {
             identity: services.identity.clone(),
@@ -77,6 +81,7 @@ impl MailState {
             events: services.events.clone(),
             internet: services.internet.clone(),
             reads: Arc::new(Semaphore::new(READS)),
+            ears,
         }
     }
 }
@@ -105,6 +110,7 @@ pub(crate) fn routes(state: MailState) -> Router {
         .merge(writing::routes())
         .merge(bell::routes())
         .merge(domains::routes())
+        .merge(receiving::routes())
         .with_state(state)
 }
 
@@ -620,6 +626,9 @@ struct MessageView {
     draft: bool,
     /// Who it hasn't reached yet, of the people it was sent to.
     undelivered: Vec<UndeliveredView>,
+    /// Whether it came from another server that failed the checks of
+    /// where mail comes from, so it may not be from who it says.
+    failed_checks: bool,
     /// The version of how it's shown, for the page's address.
     version: u32,
 }
@@ -656,7 +665,12 @@ impl From<&Undelivered> for UndeliveredView {
 }
 
 impl MessageView {
-    fn new(list: &List, message: Message, undelivered: &[Undelivered]) -> Self {
+    fn new(
+        list: &List,
+        message: Message,
+        undelivered: &[Undelivered],
+        failing: &std::collections::HashSet<MessageId>,
+    ) -> Self {
         let me = list.is_own(&message);
         let draft = message.mailboxes.contains(&list.drafts);
         let (reading, read) = match message.reading {
@@ -690,6 +704,7 @@ impl MessageView {
                 .filter(|one| one.message == message.id)
                 .map(UndeliveredView::from)
                 .collect(),
+            failed_checks: failing.contains(&message.id),
             version: show::VERSION,
         }
     }
@@ -707,6 +722,8 @@ async fn conversation(
     let list = list(&state, me.user.id, &query.list).await?;
     let messages = state.store.conversation(me.user.id, id, list.view).await?;
     let undelivered = state.store.undelivered(me.user.id, id).await?;
+    let ids = messages.iter().map(|message| message.id).collect();
+    let failing = crate::incoming::failing(&state.store.db, ids).await?;
     Ok(Json(OpenView {
         id,
         subject: messages
@@ -718,7 +735,7 @@ async fn conversation(
         inbox: list.in_inbox(&messages),
         messages: messages
             .into_iter()
-            .map(|message| MessageView::new(&list, message, &undelivered))
+            .map(|message| MessageView::new(&list, message, &undelivered, &failing))
             .collect(),
     }))
 }

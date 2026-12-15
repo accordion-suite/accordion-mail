@@ -96,6 +96,8 @@ struct Known {
 #[derive(Default)]
 struct Names {
     domain: String,
+    /// Whether its MX records send its mail here.
+    receiving: bool,
     people: HashMap<String, UserId>,
     current: HashMap<UserId, String>,
 }
@@ -306,10 +308,35 @@ impl Directory {
             .map_or(self.host.as_str(), |names| names.domain.as_str())
     }
 
-    /// Every name after the @ where an address nobody here has goes nowhere.
+    /// Every name after the @ where an address nobody here has goes nowhere:
+    /// the server's names, and domains whose mail comes here.
     pub(crate) fn only_here(&self) -> BTreeSet<String> {
         let shared = |host: &&String| !self.domains.iter().any(|names| names.domain == **host);
-        self.hosts.iter().filter(shared).cloned().collect()
+        let mut only: BTreeSet<String> = self.hosts.iter().filter(shared).cloned().collect();
+        only.extend(
+            self.domains
+                .iter()
+                .filter(|names| names.receiving)
+                .map(|names| names.domain.clone()),
+        );
+        only
+    }
+
+    /// Whether mail to `host` is this server's: one of its names, or a
+    /// domain that's on.
+    pub(crate) fn is_ours(&self, host: &str) -> bool {
+        let host = host.trim().trim_end_matches('.').to_lowercase();
+        self.hosts.contains(&host) || self.domains.iter().any(|names| names.domain == host)
+    }
+
+    /// The server's owner, who reads what other servers send to
+    /// `postmaster@`.
+    pub(crate) fn owner(&self) -> Option<Local> {
+        let known = self
+            .people
+            .values()
+            .find(|known| known.user.role == accordion_types::Role::Owner && !known.turned_off)?;
+        Some(self.of(&known.user))
     }
 
     /// Whether mail can go to other servers: it has a domain to come from.
@@ -421,11 +448,13 @@ fn usernames(people: &BTreeMap<UserId, Known>) -> Vec<(UserId, String)> {
 fn names(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Names>> {
     let mut found: Vec<Names> = conn
         .prepare_cached(
-            "SELECT name FROM mail_domains WHERE turned_on = 1 ORDER BY main DESC, name",
+            "SELECT name, receiving_at IS NOT NULL FROM mail_domains WHERE turned_on = 1
+             ORDER BY main DESC, name",
         )?
         .query_map([], |row| {
             Ok(Names {
                 domain: row.get(0)?,
+                receiving: row.get(1)?,
                 ..Names::default()
             })
         })?
