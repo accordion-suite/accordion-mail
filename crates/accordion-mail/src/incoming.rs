@@ -368,9 +368,12 @@ impl Session {
                     }
                     continue;
                 }
-                FromReceiver::Encrypt => {
+                FromReceiver::Encrypt(reply) => {
+                    // Nothing is read between the reply and the handshake,
+                    // which would take the other server's first TLS message.
+                    let ready = line.write(&reply).await.is_ok();
                     let version = match (std::mem::replace(&mut line, Line::Changing), &encrypt) {
-                        (Line::Plain(stream), Some(encrypt)) => {
+                        (Line::Plain(stream), Some(encrypt)) if ready => {
                             match tokio::time::timeout(HANDSHAKE, encrypt(stream)).await {
                                 Ok(Ok((secured, version))) => {
                                     line = Line::Encrypted(secured);

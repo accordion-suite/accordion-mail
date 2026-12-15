@@ -430,9 +430,9 @@ impl Session {
             self.reply(421, "4.7.0 Commands came after STARTTLS")?;
             return Ok(Next::Stop);
         }
-        self.reply(220, "2.0.0 Ready to start TLS")?;
         let mut channel = self.channel();
-        FromReceiver::Encrypt.write(&mut channel.stream)?;
+        FromReceiver::Encrypt(b"220 2.0.0 Ready to start TLS\r\n".to_vec())
+            .write(&mut channel.stream)?;
         match channel.frame()? {
             ToReceiver::Encrypted(Some(version)) => {
                 drop(channel);

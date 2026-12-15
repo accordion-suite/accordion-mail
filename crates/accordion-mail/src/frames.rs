@@ -39,8 +39,10 @@ pub(crate) enum ToReceiver {
 pub(crate) enum FromReceiver {
     /// Something to write to the other mail server.
     Send(Vec<u8>),
-    /// Start encryption, now that the other server has been told to.
-    Encrypt,
+    /// Write this reply to STARTTLS, then start encryption at once. The two
+    /// go together so the server reads nothing in between: the other
+    /// server's first TLS message can follow the reply straight away.
+    Encrypt(Vec<u8>),
     Ask(Ask),
     /// Keep this message, for these addresses.
     Deliver(Envelope, Vec<u8>),
@@ -242,7 +244,7 @@ impl FromReceiver {
     pub(crate) fn encode(&self) -> Vec<u8> {
         match self {
             Self::Send(bytes) => frame(SEND, bytes),
-            Self::Encrypt => frame(ENCRYPT, &[]),
+            Self::Encrypt(reply) => frame(ENCRYPT, reply),
             Self::Ask(ask) => frame(ASK, &json(ask)),
             Self::Deliver(envelope, message) => {
                 let envelope = json(envelope);
@@ -262,7 +264,7 @@ impl FromReceiver {
     pub(crate) fn decode(kind: u8, mut contents: Vec<u8>) -> io::Result<Self> {
         Ok(match kind {
             SEND => Self::Send(contents),
-            ENCRYPT => Self::Encrypt,
+            ENCRYPT => Self::Encrypt(contents),
             ASK => Self::Ask(parse(&contents)?),
             DELIVER => {
                 let length = contents
@@ -321,13 +323,16 @@ mod tests {
             },
             b"Subject: Hi\r\n\r\nHello.\r\n".to_vec(),
         );
-        let encoded = deliver.encode();
-        let (kind, length) = head(encoded[..5].try_into().unwrap()).unwrap();
-        assert_eq!(length, encoded.len() - 5);
-        assert_eq!(
-            FromReceiver::decode(kind, encoded[5..].to_vec()).unwrap(),
-            deliver
-        );
+        let encrypt = FromReceiver::Encrypt(b"220 2.0.0 Ready\r\n".to_vec());
+        for frame in [deliver, encrypt] {
+            let encoded = frame.encode();
+            let (kind, length) = head(encoded[..5].try_into().unwrap()).unwrap();
+            assert_eq!(length, encoded.len() - 5);
+            assert_eq!(
+                FromReceiver::decode(kind, encoded[5..].to_vec()).unwrap(),
+                frame
+            );
+        }
     }
 
     #[test]
