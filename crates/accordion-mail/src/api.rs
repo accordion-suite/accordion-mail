@@ -5,6 +5,7 @@
 //! `archive`, `spam`, `trash`, `starred`, `all` (everything but Trash and
 //! Spam), or a label's ID.
 
+mod accounts;
 mod bell;
 mod domains;
 mod filter;
@@ -124,6 +125,7 @@ pub(crate) fn routes(state: MailState) -> Router {
         .merge(reports::routes())
         .merge(filter::routes())
         .merge(tabs::routes())
+        .merge(accounts::routes())
         .with_state(state)
 }
 
@@ -140,6 +142,7 @@ impl From<Error> for ApiError {
             Error::LabelTaken
             | Error::TooManyLabels
             | Error::NotALabel
+            | Error::AccountInbox
             | Error::NotInTrash
             | Error::DomainTaken
             | Error::AddressTaken(_)
@@ -188,6 +191,9 @@ struct MailboxView {
     name: String,
     /// Unread conversations, or for Drafts, how many there are.
     count: u64,
+    /// For an account's Inbox, its address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
 }
 
 /// `GET /mailboxes`: what the sidebar shows.
@@ -197,6 +203,13 @@ async fn mailboxes(
 ) -> Result<Json<MailboxesView>, ApiError> {
     let owner = me.user.id;
     let counted = state.store.counted(owner).await?;
+    let accounts: BTreeMap<MailboxId, String> = state
+        .store
+        .linked(owner)
+        .await?
+        .into_iter()
+        .map(|account| (account.inbox, account.address))
+        .collect();
     let (shown, unread) = state
         .store
         .db
@@ -220,6 +233,7 @@ async fn mailboxes(
                 }
                 _ => mailbox.count,
             },
+            account: accounts.get(&mailbox.id).cloned(),
         })
         .collect();
     Ok(Json(MailboxesView {
@@ -284,12 +298,20 @@ struct List {
     drafts: MailboxId,
     inbox: MailboxId,
     spam: MailboxId,
-    /// Inbox and the rest, which aren't shown as labels.
+    /// Inbox and the rest, and accounts' Inboxes, which aren't shown as
+    /// labels.
     roles: BTreeSet<MailboxId>,
+    /// The Inbox and accounts' Inboxes.
+    inboxes: BTreeSet<MailboxId>,
 }
 
 async fn list(state: &MailState, owner: UserId, name: &str) -> Result<List, ApiError> {
     let roles = state.store.roles(owner).await?;
+    let theirs = state
+        .store
+        .db
+        .read(move |conn| crate::linked::inboxes(conn, owner))
+        .await?;
     let with = |role: Role| {
         roles
             .get(&role)
@@ -308,7 +330,8 @@ async fn list(state: &MailState, owner: UserId, name: &str) -> Result<List, ApiE
         drafts: with(Role::Drafts)?,
         inbox: with(Role::Inbox)?,
         spam: with(Role::Spam)?,
-        roles: roles.into_values().collect(),
+        inboxes: &theirs | &BTreeSet::from([with(Role::Inbox)?]),
+        roles: &roles.into_values().collect::<BTreeSet<_>>() | &theirs,
     })
 }
 
@@ -318,10 +341,12 @@ impl List {
         message.mailboxes.contains(&self.sent) || message.mailboxes.contains(&self.drafts)
     }
 
+    /// Whether any of `messages` is in an Inbox, the person's own or an
+    /// account's.
     fn in_inbox(&self, messages: &[Message]) -> bool {
         messages
             .iter()
-            .any(|message| message.mailboxes.contains(&self.inbox))
+            .any(|message| !message.mailboxes.is_disjoint(&self.inboxes))
     }
 
     /// The labels on any of `messages`.
@@ -685,6 +710,10 @@ struct MessageView {
     pictures: bool,
     /// The version of how it's shown, for the page's address.
     version: u32,
+    /// The address of the account elsewhere it came through, which an
+    /// answer goes from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
 }
 
 /// What's known of the messages in a conversation, apart from the messages
@@ -694,6 +723,8 @@ struct Marks {
     filtered: std::collections::HashSet<MessageId>,
     /// Senders the reader always sees pictures from, of the ones here.
     pictures_from: std::collections::HashSet<String>,
+    /// The address of the account elsewhere each came through, if any.
+    accounts: std::collections::HashMap<MessageId, String>,
 }
 
 /// Someone a sent message hasn't reached.
@@ -779,6 +810,7 @@ impl MessageView {
                 && message.mailboxes.contains(&list.spam),
             pictures,
             version: show::VERSION,
+            account: marks.accounts.get(&message.id).cloned(),
         }
     }
 }
@@ -799,8 +831,9 @@ async fn conversation(
     let senders = crate::pictures::senders(&state.store.db, me.user.id).await?;
     let marks = Marks {
         failing: crate::incoming::failing(&state.store.db, ids.clone()).await?,
-        filtered: crate::spam::filtered(&state.store.db, ids).await?,
+        filtered: crate::spam::filtered(&state.store.db, ids.clone()).await?,
         pictures_from: senders.into_iter().collect(),
+        accounts: crate::linked::came_through(&state.store.db, ids).await?,
     };
     Ok(Json(OpenView {
         id,

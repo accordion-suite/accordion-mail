@@ -57,7 +57,10 @@ impl Store {
                          WHERE m.owner_id = ?1 AND m.bell IS NOT NULL AND m.seen = 0
                            AND EXISTS (SELECT 1 FROM mail_placements p
                                        JOIN mail_mailboxes b ON b.id = p.mailbox_id
-                                       WHERE p.message_id = m.id AND b.role = 'inbox')
+                                       WHERE p.message_id = m.id
+                                         AND (b.role = 'inbox' OR EXISTS (
+                                             SELECT 1 FROM mail_linked l
+                                             WHERE l.inbox_id = b.id)))
                          ORDER BY m.received_at DESC LIMIT ?2"
                     ))?
                     .query_map((owner.as_uuid(), MOST as i64), |row| {

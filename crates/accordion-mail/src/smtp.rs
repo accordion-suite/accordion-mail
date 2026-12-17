@@ -310,7 +310,7 @@ fn reachable(addresses: Vec<IpAddr>) -> Vec<IpAddr> {
 }
 
 /// IPv4 addresses first, and only a few.
-fn first_few(addresses: Vec<IpAddr>) -> Vec<IpAddr> {
+pub(crate) fn first_few(addresses: Vec<IpAddr>) -> Vec<IpAddr> {
     let ipv4: Vec<IpAddr> = addresses.iter().copied().filter(IpAddr::is_ipv4).collect();
     let mut some = if ipv4.is_empty() { addresses } else { ipv4 };
     some.truncate(MAX_ADDRESSES);
@@ -471,6 +471,12 @@ async fn hand_over(
 
 // Relays.
 
+/// Hands a message to a relay or a mail service, such as Gmail's for mail
+/// from a Gmail address.
+pub(crate) async fn submit(internet: &dyn Internet, parcel: &Parcel<'_>, relay: &Relay) -> Report {
+    through(internet, parcel, relay).await
+}
+
 /// Delivers a message through a relay. What the relay says about each
 /// address counts as a server's would. When the relay itself doesn't work,
 /// such as when it refuses the password, everyone waits, so an admin can
@@ -546,7 +552,7 @@ async fn relay_open(
             })?;
         offers = talk.hello(hello).await?;
     }
-    talk.sign_in(&offers, &relay.username, &relay.password)
+    talk.sign_in(&offers, &relay.host, &relay.username, &relay.password)
         .await?;
     Ok((talk, offers))
 }
@@ -569,8 +575,10 @@ pub(crate) async fn check_relay(
     }
     Err(match why {
         Some(Failed::Broken(err)) => format!(
-            "Accordion couldn't reach {} on port {} ({err}). Check the server and port.",
-            relay.host, relay.port
+            "Accordion couldn't reach {} on port {} ({}). Check the server and port.",
+            relay.host,
+            relay.port,
+            err.to_string().trim_end_matches('.')
         ),
         Some(failed) => failed.to_string(),
         None => format!(
@@ -631,7 +639,7 @@ struct Offers {
     auth: Vec<String>,
 }
 
-trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
+pub(crate) trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Connection for T {}
 
 /// A conversation with a mail server.
@@ -723,34 +731,40 @@ impl Talk {
         Ok(Self(BufReader::new(Box::new(stream))))
     }
 
-    /// Signs in to a relay, with the first way it offers that Accordion
-    /// knows.
-    async fn sign_in(&mut self, offers: &Offers, user: &str, password: &str) -> Result<(), Failed> {
+    /// Signs in to a relay or a mail service, with the first way it offers
+    /// that Accordion knows.
+    async fn sign_in(
+        &mut self,
+        offers: &Offers,
+        host: &str,
+        user: &str,
+        password: &str,
+    ) -> Result<(), Failed> {
         let answer = if offers.auth.iter().any(|way| way == "PLAIN") {
             let both = Base64::encode_string(format!("\0{user}\0{password}").as_bytes());
             self.ask(&format!("AUTH PLAIN {both}")).await?
         } else if offers.auth.iter().any(|way| way == "LOGIN") {
             let asked = self.ask("AUTH LOGIN").await?;
             if asked.code != 334 {
-                return Err(signed_out(&asked));
+                return Err(signed_out(host, &asked));
             }
             let asked = self.ask(&Base64::encode_string(user.as_bytes())).await?;
             if asked.code != 334 {
-                return Err(signed_out(&asked));
+                return Err(signed_out(host, &asked));
             }
             self.ask(&Base64::encode_string(password.as_bytes()))
                 .await?
         } else {
             return Err(Failed::Said {
                 later: true,
-                said: "The relay doesn't offer a way to sign in that Accordion knows (PLAIN or \
-                       LOGIN)."
-                    .to_owned(),
+                said: format!(
+                    "{host} doesn't offer a way to sign in that Accordion knows (PLAIN or LOGIN)."
+                ),
             });
         };
         match answer.code {
             235 => Ok(()),
-            _ => Err(signed_out(&answer)),
+            _ => Err(signed_out(host, &answer)),
         }
     }
 
@@ -811,18 +825,18 @@ impl Talk {
     }
 }
 
-/// Why a relay didn't let Accordion sign in.
-fn signed_out(answer: &Answer) -> Failed {
+/// Why a relay or mail service didn't let Accordion sign in.
+fn signed_out(host: &str, answer: &Answer) -> Failed {
     Failed::Said {
         later: true,
         said: format!(
-            "The relay didn't accept the username and password. It said: {}",
+            "{host} didn't accept the username and password. It said: {}",
             answer.said()
         ),
     }
 }
 
-async fn tls_connect<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn tls_connect<S: AsyncRead + AsyncWrite + Unpin>(
     host: &str,
     check: &Check,
     stream: S,
@@ -847,7 +861,10 @@ fn with_dots(message: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn within<T>(limit: Duration, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+pub(crate) async fn within<T>(
+    limit: Duration,
+    work: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
     timeout(limit, work)
         .await
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))

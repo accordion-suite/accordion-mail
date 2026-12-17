@@ -16,8 +16,10 @@ mod domains;
 mod drafts;
 mod frames;
 pub mod gmail;
+mod imap;
 mod importer;
 mod incoming;
+mod linked;
 mod maildir;
 pub mod message;
 mod outside;
@@ -76,6 +78,7 @@ static MIGRATIONS: &[Migration] = &[
     reports::MIGRATION,
     importer::MIGRATION,
     tabs::MIGRATION,
+    linked::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.
@@ -159,6 +162,7 @@ impl Module for Mail {
             let queue = queue::Queue::new(store.clone(), &services, addresses);
             let indexer = words::Indexer::new(store.clone(), &services);
             let learner = spam::Learner::new(store.db.clone());
+            let fetcher = linked::Fetcher::new(store.clone(), &services);
             // Gmail's mail from Takeout, while Mail is on.
             let importing =
                 services
@@ -174,7 +178,7 @@ impl Module for Mail {
                 stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
-                stopping,
+                stopping.clone(),
             );
             Ok(Started {
                 routes: Routes {
@@ -189,7 +193,8 @@ impl Module for Mail {
                         indexer.run(indexing),
                         reader.run(reading),
                         incoming.run(receiving),
-                        learner.run(learning)
+                        learner.run(learning),
+                        fetcher.run(stopping)
                     );
                     drop(importing);
                 })),

@@ -468,10 +468,22 @@ async fn send(
         mut html,
         mut text,
         answers,
+        from: chosen,
     } = saved.draft;
     state.addresses.remember().await?;
     let directory = state.addresses.directory().await?;
-    let going = destinations(&directory, [&mut to, &mut cc, &mut bcc])?;
+    let own = directory.of(&me.user);
+    // From an account elsewhere, it goes through that account's server.
+    let account = match chosen.filter(|chosen| !own.all.contains(chosen)) {
+        Some(chosen) => Some(state.store.account_at(owner, &chosen).await?.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("{chosen} isn't one of your accounts anymore. Choose another From address."),
+            )
+        })?),
+        None => None,
+    };
+    let going = destinations(&directory, [&mut to, &mut cc, &mut bcc], account.is_some())?;
     let mut files = Vec::new();
     for file in saved.files {
         let content_id = file.content_id(id);
@@ -508,9 +520,21 @@ async fn send(
     }
 
     let sent = MessageId::generate();
-    let from = directory.of(&me.user).person();
+    let mut from = own.person();
+    let mut host = directory.main().to_owned();
+    if let Some(account) = &account {
+        host = account
+            .address
+            .rsplit_once('@')
+            .map_or(host, |(_, domain)| domain.to_owned());
+        from = Person {
+            name: account.name.clone().or(from.name),
+            address: account.address.clone(),
+        };
+    }
+    let message_id = format!("{}@{host}", sent.as_uuid());
     let contents = Letter {
-        id: format!("{}@{}", sent.as_uuid(), directory.main()),
+        id: message_id.clone(),
         from: from.clone(),
         to,
         cc,
@@ -544,6 +568,7 @@ async fn send(
         to_self,
         from: from.address,
         outside: going.outside,
+        via: account.map(|account| (account.id, message_id)),
     };
     let conversation = state.store.send(owner, outgoing).await?;
     Ok(Json(SentView {
@@ -563,7 +588,11 @@ struct Going {
 
 /// Works out where a message goes. Gives people on this server their names
 /// where the message has none.
-fn destinations(directory: &Directory, lists: [&mut Vec<Person>; 3]) -> Result<Going, ApiError> {
+fn destinations(
+    directory: &Directory,
+    lists: [&mut Vec<Person>; 3],
+    through_account: bool,
+) -> Result<Going, ApiError> {
     let refuse = |message: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message);
     let mut going = Going::default();
     let mut outside = BTreeSet::new();
@@ -595,6 +624,16 @@ fn destinations(directory: &Directory, lists: [&mut Vec<Person>; 3]) -> Result<G
                 return Err(refuse(format!(
                     "Nobody here has the address {address}. Check the spelling."
                 )));
+            }
+            // An account elsewhere sends anywhere.
+            Destination::Elsewhere if through_account => {
+                let domain = address
+                    .rsplit_once('@')
+                    .and_then(|(_, host)| crate::domains::plain_domain(&host.to_lowercase()))
+                    .unwrap_or_default();
+                if outside.insert(address.to_lowercase()) {
+                    going.outside.push((person.clone(), domain));
+                }
             }
             Destination::Elsewhere => {
                 return Err(refuse(format!(

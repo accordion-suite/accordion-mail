@@ -153,6 +153,16 @@ impl World {
         post
     }
 
+    /// A listener on this computer that stands for `host` at `address`,
+    /// for stand-in servers of other kinds.
+    pub async fn bind(&self, host: &str, address: &str) -> TcpListener {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        self.set_addresses(host, &[address]);
+        self.change(|it| it.ports.insert(address.parse().unwrap(), port));
+        listener
+    }
+
     /// Puts `contents` at a web address.
     pub fn put_web(&self, address: &str, contents: &[u8]) {
         self.change(|it| it.web.insert(address.to_owned(), contents.to_vec()));
@@ -664,7 +674,7 @@ fn certificate() -> Arc<ServerConfig> {
 }
 
 #[allow(deprecated)]
-fn server_config(chain: Vec<CertificateDer<'static>>, key: Vec<u8>) -> Arc<ServerConfig> {
+pub fn server_config(chain: Vec<CertificateDer<'static>>, key: Vec<u8>) -> Arc<ServerConfig> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     Arc::new(

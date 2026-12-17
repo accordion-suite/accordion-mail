@@ -495,7 +495,7 @@ fn keep_one(
 
 /// The conversation for Gmail's, the same in every import, so a message
 /// brought later joins the ones brought before.
-fn gmail_thread(owner: UserId, thread: &str) -> ThreadId {
+pub(crate) fn gmail_thread(owner: UserId, thread: &str) -> ThreadId {
     let hash = Sha256::new()
         .chain_update(owner.as_uuid().as_bytes())
         .chain_update(b"gmail thread ")

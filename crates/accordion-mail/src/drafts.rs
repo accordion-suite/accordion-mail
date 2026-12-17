@@ -21,6 +21,7 @@ use accordion_types::{MessageId, ThreadId, UserId};
 use serde::{Deserialize, Serialize};
 
 use crate::compose::Letter;
+use crate::linked::{self, LinkedId};
 use crate::message::{Attachment, MAX_PREVIEW, Person, READER, Read, one_line};
 use crate::store::{
     Error, Flag, Insert, Role, Store, arrange, ensure_account, erase, hash_from, insert,
@@ -114,6 +115,10 @@ pub struct Draft {
     /// The same text on its own.
     pub text: String,
     pub answers: Option<Answers>,
+    /// The address it goes from, if it's one of the person's accounts
+    /// elsewhere rather than their own here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 /// The message a draft answers.
@@ -194,6 +199,8 @@ pub(crate) struct Outgoing {
     /// Everyone on other servers it goes to, each with their domain as DNS
     /// has it.
     pub outside: Vec<(Person, String)>,
+    /// The account elsewhere it goes through, and its Message-ID.
+    pub via: Option<(LinkedId, String)>,
 }
 
 impl Draft {
@@ -217,6 +224,17 @@ impl Draft {
         if let Some(answers) = &mut self.answers {
             answers.intro = answers.intro.chars().take(MAX_INTRO).collect();
         }
+        self.from = self
+            .from
+            .take()
+            .map(|from| {
+                one_line(&from)
+                    .to_lowercase()
+                    .chars()
+                    .take(MAX_LINE)
+                    .collect()
+            })
+            .filter(|from: &String| !from.is_empty());
         Ok(self)
     }
 
@@ -569,6 +587,7 @@ impl Store {
             to_self,
             from,
             outside,
+            via,
         } = out;
         let thread = self
             .storage
@@ -635,17 +654,20 @@ impl Store {
                             ),
                         )?;
                     }
+                    if let Some((_, message_id)) = &via {
+                        linked::note_sent(tx, owner, &from, message_id)?;
+                    }
                     for (person, domain) in &outside {
                         tx.execute(
                             concat!(
                                 "INSERT INTO mail_outside
                                      (id, message_id, sender, name, address, domain, queued_at,
-                                      next_at)
+                                      next_at, linked_id)
                                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ",
                                 sql_now!(),
                                 ", ",
                                 sql_now!(),
-                                ")"
+                                ", ?7)"
                             ),
                             (
                                 MessageId::generate().as_uuid(),
@@ -654,6 +676,7 @@ impl Store {
                                 &person.name,
                                 &person.address,
                                 domain,
+                                via.as_ref().map(|(linked, _)| *linked.as_uuid()),
                             ),
                         )?;
                         tx.execute(

@@ -31,7 +31,7 @@ use tokio::sync::Notify;
 
 use crate::maildir::{self, folder_name};
 use crate::message::{MAX_MESSAGE, READER, Read};
-use crate::{MIGRATIONS, OWNER, drafts, threads, words};
+use crate::{MIGRATIONS, OWNER, drafts, linked, threads, words};
 
 /// The longest label, in characters, with the labels it's nested in.
 const MAX_LABEL: usize = 200;
@@ -155,6 +155,11 @@ pub enum Error {
 
     #[error("Inbox, Drafts, Sent, Archive, Spam, and Trash can't be renamed or deleted.")]
     NotALabel,
+
+    #[error(
+        "An account's Inbox can't be renamed or deleted. Remove the account in Settings instead."
+    )]
+    AccountInbox,
 
     #[error("Only messages in Trash or Spam can be deleted for good.")]
     NotInTrash,
@@ -363,6 +368,8 @@ pub struct Store {
     pub(crate) index: Database,
     /// Rung when the index may be behind.
     pub(crate) reworded: Arc<Notify>,
+    /// Rung when an account elsewhere may be due a look ([`crate::linked`]).
+    pub(crate) fetching: Arc<Notify>,
 }
 
 impl Store {
@@ -392,6 +399,7 @@ impl Store {
             changed: Arc::default(),
             index: words::open(services).await?,
             reworded: Arc::default(),
+            fetching: Arc::default(),
         })
     }
 
@@ -545,6 +553,9 @@ impl Store {
         self.db
             .write(move |tx| {
                 let (_, old) = label(tx, owner, id)?;
+                if linked::is_inbox(tx, id)? {
+                    return Err(Error::AccountInbox);
+                }
                 let family = label_and_nested(tx, owner, &old)?;
                 let renamed: Vec<(MailboxId, String)> = family
                     .iter()
@@ -594,6 +605,11 @@ impl Store {
                     .into_iter()
                     .map(|(id, _)| id)
                     .collect();
+                for id in &family {
+                    if linked::is_inbox(tx, *id)? {
+                        return Err(Error::AccountInbox);
+                    }
+                }
                 let mut inside = BTreeSet::new();
                 for id in &family {
                     inside.extend(messages_in(tx, *id)?);
@@ -1038,6 +1054,22 @@ pub(crate) fn label_named(
     Ok(Some(insert_mailbox(tx, owner, None, &name)?))
 }
 
+/// The Inbox for an account elsewhere, named after its address, with a
+/// number if a label has that name.
+pub(crate) fn make_inbox(
+    tx: &Transaction<'_>,
+    owner: UserId,
+    address: &str,
+) -> Result<MailboxId, Error> {
+    let mut name = address.to_owned();
+    let mut number = 2;
+    while mailbox_named(tx, owner, &name)?.is_some() {
+        name = format!("{address} ({number})");
+        number += 1;
+    }
+    insert_mailbox(tx, owner, None, &name)
+}
+
 /// Makes the labels that `name` is nested in, if they don't exist.
 fn make_parents(tx: &Transaction<'_>, owner: UserId, name: &str) -> Result<(), Error> {
     for (end, _) in name.match_indices('/') {
@@ -1227,6 +1259,9 @@ pub(crate) fn arrange(
             .find(|role| role.is_exclusive() && ids.contains(&place(*role)))
     };
     let (inbox, archive) = (place(Role::Inbox), place(Role::Archive));
+    // Each account elsewhere has an Inbox too.
+    let mut inboxes = linked::inboxes(tx, owner)?;
+    inboxes.insert(inbox);
 
     let now: BTreeSet<MailboxId> = tx
         .prepare_cached("SELECT mailbox_id FROM mail_placements WHERE message_id = ?1")?
@@ -1254,8 +1289,8 @@ pub(crate) fn arrange(
         then = &(&now | add) - remove;
     }
     if add.contains(&archive) {
-        then.remove(&inbox);
-    } else if add.contains(&inbox) {
+        then.retain(|id| !inboxes.contains(id));
+    } else if !add.is_disjoint(&inboxes) {
         then.remove(&archive);
     }
     if then.is_empty() {

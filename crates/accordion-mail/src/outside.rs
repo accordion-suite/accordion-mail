@@ -25,10 +25,12 @@ use tokio::task::JoinSet;
 use crate::addresses::Addresses;
 use crate::compose::without_bcc;
 use crate::domains;
+use crate::linked::{self, LinkedId};
 use crate::message::Person;
 use crate::queue::{Undeliverable, Waits};
 use crate::relay;
 use crate::sign::with_whole_lines;
+use crate::smtp;
 use crate::smtp::{Outcome, Parcel, Reason};
 use crate::store::{Error, Store, hash_from};
 
@@ -72,6 +74,8 @@ struct Trip {
     hash: ContentHash,
     from: String,
     domain: String,
+    /// The account elsewhere it goes through, for mail from its address.
+    linked: Option<LinkedId>,
     stops: Vec<Stop>,
 }
 
@@ -158,7 +162,7 @@ impl Outside {
                 conn.prepare_cached(
                     "SELECT o.id, o.message_id, m.owner_id, m.blob, o.sender, o.domain, o.name,
                             o.address, o.tries,
-                            o.queued_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)
+                            o.queued_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1), o.linked_id
                      FROM mail_outside o JOIN mail_messages m ON m.id = o.message_id
                      WHERE o.next_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                      ORDER BY o.next_at LIMIT ?2",
@@ -171,6 +175,9 @@ impl Outside {
                             hash: hash_from(row, 3)?,
                             from: row.get(4)?,
                             domain: row.get(5)?,
+                            linked: row
+                                .get::<_, Option<uuid::Uuid>>(10)?
+                                .map(LinkedId::from_uuid),
                             stops: Vec::new(),
                         },
                         Stop {
@@ -194,12 +201,16 @@ impl Outside {
             if going.contains(&stop.id) {
                 continue;
             }
-            let at = *known
-                .entry((trip.message, trip.domain.clone()))
-                .or_insert_with(|| {
-                    trips.push(trip);
-                    trips.len() - 1
-                });
+            // Through an account, everyone goes at once, so its Sent folder
+            // has one copy.
+            let together = match trip.linked {
+                Some(linked) => format!("account {linked}"),
+                None => trip.domain.clone(),
+            };
+            let at = *known.entry((trip.message, together)).or_insert_with(|| {
+                trips.push(trip);
+                trips.len() - 1
+            });
             trips[at].stops.push(stop);
         }
         Ok(trips)
@@ -249,6 +260,9 @@ impl Outside {
     }
 
     async fn send(&self, trip: &Trip) -> Result<Vec<Outcome>, Error> {
+        if let Some(linked) = trip.linked {
+            return self.send_through(trip, linked).await;
+        }
         let all = |outcome| Ok(vec![outcome; trip.stops.len()]);
         let from_domain = trip.from.rsplit_once('@').map_or("", |(_, domain)| domain);
         let (Some(domain), Some(hello)) = (
@@ -288,6 +302,34 @@ impl Outside {
             sent_now(&self.store, &domain.name).await?;
         }
         Ok(sent.report.outcomes)
+    }
+
+    /// Sends a message through the account elsewhere it's from, which signs
+    /// it, then adds it to the account's Sent folder if the account doesn't.
+    async fn send_through(&self, trip: &Trip, linked: LinkedId) -> Result<Vec<Outcome>, Error> {
+        let all = |outcome| Ok(vec![outcome; trip.stops.len()]);
+        let Some(account) = self.store.account(trip.owner, linked).await? else {
+            return all(Outcome::Refused(Reason::Said(REMOVED.to_owned())));
+        };
+        let contents = with_whole_lines(&without_bcc(&self.store.contents(trip.hash).await?));
+        let to: Vec<String> = trip
+            .stops
+            .iter()
+            .map(|stop| plain(&stop.to.address, &trip.domain))
+            .collect();
+        let hello = self.addresses.host();
+        let parcel = Parcel {
+            hello: &hello,
+            from: &trip.from,
+            domain: &trip.domain,
+            to: &to,
+            message: &contents,
+        };
+        let report = smtp::submit(self.internet.as_ref(), &parcel, &account.relay()).await;
+        if report.outcomes.contains(&Outcome::Taken) {
+            linked::file_sent(self.internet.as_ref(), &account, &contents).await;
+        }
+        Ok(report.outcomes)
     }
 
     /// Notes what became of a message for one address.

@@ -16,6 +16,7 @@ use accordion_core::db::rusqlite::{Connection, Transaction, params};
 use accordion_types::{MailboxId, MessageId, ThreadId, UserId};
 use serde::{Deserialize, Serialize};
 
+use crate::linked;
 use crate::store::{
     Error, Flag, MESSAGE_COLUMNS, Message, Role, Store, arrange, delete, label, message_from,
     next_modseq, role_from, set_flag, touch,
@@ -333,7 +334,9 @@ impl Store {
                 if let Change::Label(id) | Change::Unlabel(id) | Change::Move(id) = change {
                     label(tx, owner, id)?;
                 }
-                let picked = pick(tx, owner, view, chosen, change, inbox)?;
+                let mut inboxes = linked::inboxes(tx, owner)?;
+                inboxes.insert(inbox);
+                let picked = pick(tx, owner, view, chosen, change, inbox, &inboxes)?;
                 if picked.is_empty() {
                     return Ok(picked);
                 }
@@ -352,8 +355,13 @@ impl Store {
                         Change::Archive => {
                             arrange(tx, owner, was.id, &to(Role::Archive)?, &none)?;
                         }
+                        // Mail from an account elsewhere goes back to its own.
                         Change::Inbox => {
-                            arrange(tx, owner, was.id, &to(Role::Inbox)?, &trash_and_spam)?;
+                            let back = match linked::inbox_of(tx, was.id)? {
+                                Some(theirs) => BTreeSet::from([theirs]),
+                                None => to(Role::Inbox)?,
+                            };
+                            arrange(tx, owner, was.id, &back, &trash_and_spam)?;
                         }
                         Change::Trash => arrange(tx, owner, was.id, &to(Role::Trash)?, &none)?,
                         Change::Spam => arrange(tx, owner, was.id, &to(Role::Spam)?, &none)?,
@@ -588,6 +596,7 @@ fn pick(
     chosen: Chosen,
     change: Change,
     inbox: MailboxId,
+    inboxes: &BTreeSet<MailboxId>,
 ) -> Result<Vec<Was>, Error> {
     let one_by_one = matches!(chosen, Chosen::Messages(_));
     let mut found = candidates(tx, owner, view, chosen)?;
@@ -609,7 +618,10 @@ fn pick(
                 let newest = newest(&found);
                 found.retain(|one| newest.contains(&one.was.id));
             }
-            Change::Archive | Change::Tab(_) => {
+            Change::Archive => {
+                found.retain(|one| !one.was.mailboxes.is_disjoint(inboxes));
+            }
+            Change::Tab(_) => {
                 found.retain(|one| one.was.mailboxes.contains(&inbox));
             }
             Change::Inbox | Change::Spam => {
