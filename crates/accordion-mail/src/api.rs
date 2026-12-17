@@ -15,7 +15,7 @@ mod reports;
 mod tabs;
 mod writing;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use accordion_core::events::Events;
@@ -146,7 +146,10 @@ impl From<Error> for ApiError {
             | Error::NotInTrash
             | Error::DomainTaken
             | Error::AddressTaken(_)
-            | Error::DraftInTrash => StatusCode::CONFLICT,
+            | Error::DraftInTrash
+            | Error::Waiting
+            | Error::NotDue => StatusCode::CONFLICT,
+            Error::SendAt => StatusCode::UNPROCESSABLE_ENTITY,
             Error::DraftChanged => StatusCode::PRECONDITION_FAILED,
             Error::TooLarge | Error::FilesTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Storage(err) => return err.into(),
@@ -172,6 +175,8 @@ struct MailboxesView {
     /// How many days messages stay in Trash and Spam.
     trash_days: u32,
     tabs: TabsView,
+    /// How many messages wait until a time their writer chose.
+    scheduled: u64,
 }
 
 /// The Inbox's tabs.
@@ -210,13 +215,14 @@ async fn mailboxes(
         .into_iter()
         .map(|account| (account.inbox, account.address))
         .collect();
-    let (shown, unread) = state
+    let (shown, unread, scheduled) = state
         .store
         .db
         .read(move |conn| {
             Ok::<_, Error>((
                 crate::tabs::shown(conn, owner)?,
                 crate::tabs::unread(conn, owner)?,
+                crate::later::scheduled_count(conn, owner)?,
             ))
         })
         .await?;
@@ -240,6 +246,7 @@ async fn mailboxes(
         mailboxes,
         trash_days: state.storage.retention().await?.trash_days,
         tabs: TabsView { shown, unread },
+        scheduled,
     }))
 }
 
@@ -321,6 +328,7 @@ async fn list(state: &MailState, owner: UserId, name: &str) -> Result<List, ApiE
     let view = match (name, Role::parse(name)) {
         ("starred", _) => View::Starred,
         ("all", _) => View::All,
+        ("scheduled", _) => View::Scheduled,
         (_, Some(role)) => View::Mailbox(with(role)?),
         (id, None) => View::Mailbox(id.parse().map_err(|_| Error::NoMailbox)?),
     };
@@ -461,8 +469,12 @@ struct ConversationView {
     attachments: bool,
     /// Whether it has a draft.
     draft: bool,
-    /// The draft, when that's all there is to it.
+    /// The draft, when that's all there is to it, unless it's waiting to be
+    /// sent.
     draft_id: Option<MessageId>,
+    /// When its soonest message waiting to be sent goes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduled: Option<String>,
     labels: Vec<MailboxId>,
     /// Whether any of it is in Inbox, which a search shows.
     inbox: bool,
@@ -505,8 +517,13 @@ fn read(message: &Message) -> Option<&Read> {
 }
 
 impl ConversationView {
-    fn new(list: &List, conversation: Conversation) -> Self {
+    fn new(list: &List, conversation: Conversation, waiting: &HashMap<MessageId, String>) -> Self {
         let messages = &conversation.messages;
+        let scheduled = messages
+            .iter()
+            .filter_map(|message| waiting.get(&message.id))
+            .min()
+            .cloned();
         let mut people: Vec<Writer> = Vec::new();
         for message in messages {
             let me = list.is_own(message);
@@ -537,6 +554,7 @@ impl ConversationView {
                 View::Mailbox(id) if id == list.sent || id == list.drafts => {
                     message.mailboxes.contains(&id)
                 }
+                View::Scheduled => waiting.contains_key(&message.id),
                 _ => alone,
             })
             .and_then(read)
@@ -579,16 +597,21 @@ impl ConversationView {
                 .iter()
                 .any(|message| message.mailboxes.contains(&list.drafts)),
             draft_id: match &messages[..] {
-                [only] if only.mailboxes.contains(&list.drafts) => Some(only.id),
+                [only]
+                    if only.mailboxes.contains(&list.drafts) && !waiting.contains_key(&only.id) =>
+                {
+                    Some(only.id)
+                }
                 _ => None,
             },
+            scheduled,
             labels: list.labels(messages),
             inbox: list.in_inbox(messages),
             found: None,
         }
     }
 
-    fn found(list: &List, found: Found) -> Self {
+    fn found(list: &List, found: Found, waiting: &HashMap<MessageId, String>) -> Self {
         Self {
             found: Some(FoundView {
                 message: found.message,
@@ -601,7 +624,7 @@ impl ConversationView {
                         .collect()
                 }),
             }),
-            ..Self::new(list, found.conversation)
+            ..Self::new(list, found.conversation, waiting)
         }
     }
 }
@@ -634,9 +657,11 @@ async fn conversations(
             .store
             .conversations(me.user.id, list.view, tab, after, PAGE)
             .await?;
+        let waiting = scheduled_in(&state, found.iter().map(|one| &one.messages)).await?;
         let rows = found.into_iter();
         (
-            rows.map(|one| ConversationView::new(&list, one)).collect(),
+            rows.map(|one| ConversationView::new(&list, one, &waiting))
+                .collect(),
             next,
         )
     } else {
@@ -644,9 +669,11 @@ async fn conversations(
             .store
             .find(me.user.id, list.view, wanted, after, PAGE)
             .await?;
+        let waiting =
+            scheduled_in(&state, found.iter().map(|one| &one.conversation.messages)).await?;
         let rows = found.into_iter();
         (
-            rows.map(|one| ConversationView::found(&list, one))
+            rows.map(|one| ConversationView::found(&list, one, &waiting))
                 .collect(),
             next,
         )
@@ -655,6 +682,23 @@ async fn conversations(
         conversations,
         next: next.map(|Place(at, id)| format!("{at}_{id}")),
     }))
+}
+
+/// When each draft in these conversations goes, of those waiting until a
+/// time their writer chose.
+async fn scheduled_in<'a>(
+    state: &MailState,
+    conversations: impl Iterator<Item = &'a Vec<Message>>,
+) -> Result<HashMap<MessageId, String>, ApiError> {
+    let drafts: Vec<MessageId> = conversations
+        .flatten()
+        .filter(|message| message.flags.contains(&Flag::Draft))
+        .map(|message| message.id)
+        .collect();
+    if drafts.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(crate::later::scheduled(&state.store.db, drafts).await?)
 }
 
 #[derive(Deserialize)]
@@ -714,6 +758,9 @@ struct MessageView {
     /// answer goes from.
     #[serde(skip_serializing_if = "Option::is_none")]
     account: Option<String>,
+    /// For a draft waiting until a time its writer chose, when it goes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_at: Option<String>,
 }
 
 /// What's known of the messages in a conversation, apart from the messages
@@ -725,6 +772,8 @@ struct Marks {
     pictures_from: std::collections::HashSet<String>,
     /// The address of the account elsewhere each came through, if any.
     accounts: std::collections::HashMap<MessageId, String>,
+    /// When each draft waiting until a time its writer chose goes.
+    scheduled: HashMap<MessageId, String>,
 }
 
 /// Someone a sent message hasn't reached.
@@ -811,6 +860,7 @@ impl MessageView {
             pictures,
             version: show::VERSION,
             account: marks.accounts.get(&message.id).cloned(),
+            send_at: marks.scheduled.get(&message.id).cloned(),
         }
     }
 }
@@ -829,7 +879,9 @@ async fn conversation(
     let undelivered = state.store.undelivered(me.user.id, id).await?;
     let ids: Vec<MessageId> = messages.iter().map(|message| message.id).collect();
     let senders = crate::pictures::senders(&state.store.db, me.user.id).await?;
+    let scheduled = scheduled_in(&state, std::iter::once(&messages)).await?;
     let marks = Marks {
+        scheduled,
         failing: crate::incoming::failing(&state.store.db, ids.clone()).await?,
         filtered: crate::spam::filtered(&state.store.db, ids.clone()).await?,
         pictures_from: senders.into_iter().collect(),

@@ -43,6 +43,8 @@ pub enum View {
     Starred,
     /// Everything that isn't in Trash or Spam.
     All,
+    /// Messages waiting until a time their writer chose, the soonest first.
+    Scheduled,
 }
 
 /// A place in a list, for what comes after it: when the newest message a
@@ -143,7 +145,11 @@ impl Store {
                 .prepare_cached(
                     "SELECT b.id, b.role, b.name,
                             CASE b.role WHEN 'drafts' THEN
-                                (SELECT count(*) FROM mail_placements p WHERE p.mailbox_id = b.id)
+                                (SELECT count(*) FROM mail_placements p
+                                 WHERE p.mailbox_id = b.id AND NOT EXISTS (
+                                     SELECT 1 FROM mail_drafts d
+                                     WHERE d.message_id = p.message_id
+                                       AND d.send_at IS NOT NULL))
                             END
                      FROM mail_mailboxes b WHERE b.owner_id = ?1 ORDER BY b.name_key",
                 )?
@@ -220,6 +226,9 @@ impl Store {
                            AND (p.received_at, p.message_id) < (?3, ?4)
                            AND (?6 IS NULL
                                 OR instr(?6, ',' || coalesce(m.category, 'primary') || ',') > 0)
+                           AND NOT EXISTS (SELECT 1 FROM mail_drafts d
+                                           WHERE d.message_id = p.message_id
+                                             AND d.send_at IS NOT NULL)
                            AND NOT EXISTS (
                                SELECT 1 FROM mail_messages n INDEXED BY mail_messages_thread
                                CROSS JOIN mail_placements q
@@ -232,6 +241,8 @@ impl Store {
                         "SELECT m.thread_id, m.received_at, m.id FROM mail_messages m
                          WHERE m.owner_id = ?1 AND ?2 IS NULL AND ?6 IS NULL AND m.starred = 1
                            AND m.removed_at IS NULL AND (m.received_at, m.id) < (?3, ?4)
+                           AND NOT EXISTS (SELECT 1 FROM mail_drafts d
+                                           WHERE d.message_id = m.id AND d.held = 1)
                            AND NOT EXISTS (
                                SELECT 1 FROM mail_messages n INDEXED BY mail_messages_thread
                                WHERE n.owner_id = m.owner_id AND n.thread_id = m.thread_id
@@ -243,6 +254,8 @@ impl Store {
                         "SELECT m.thread_id, m.received_at, m.id FROM mail_messages m
                          WHERE m.owner_id = ?1 AND ?2 IS NULL AND ?6 IS NULL
                            AND m.removed_at IS NULL AND (m.received_at, m.id) < (?3, ?4)
+                           AND NOT EXISTS (SELECT 1 FROM mail_drafts d
+                                           WHERE d.message_id = m.id AND d.held = 1)
                            AND NOT EXISTS (
                                SELECT 1 FROM mail_messages n INDEXED BY mail_messages_thread
                                WHERE n.owner_id = m.owner_id AND n.thread_id = m.thread_id
@@ -250,13 +263,30 @@ impl Store {
                                  AND (n.received_at, n.id) > (m.received_at, m.id))
                          ORDER BY m.received_at DESC, m.id DESC LIMIT ?5"
                     }
+                    // The soonest first, each conversation by its soonest.
+                    View::Scheduled => {
+                        "SELECT m.thread_id, d.send_at, m.id
+                         FROM mail_drafts d JOIN mail_messages m ON m.id = d.message_id
+                         WHERE m.owner_id = ?1 AND ?2 IS NULL AND ?6 IS NULL
+                           AND d.send_at IS NOT NULL AND d.held = 0 AND m.removed_at IS NULL
+                           AND (d.send_at, m.id) > (?3, ?4)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM mail_drafts e JOIN mail_messages n ON n.id = e.message_id
+                               WHERE n.owner_id = m.owner_id AND n.thread_id = m.thread_id
+                                 AND e.send_at IS NOT NULL AND e.held = 0
+                                 AND n.removed_at IS NULL
+                                 AND (e.send_at, n.id) < (d.send_at, m.id))
+                         ORDER BY d.send_at, m.id LIMIT ?5"
+                    }
                 };
                 let mailbox = match view {
                     View::Mailbox(id) => Some(id.as_uuid()),
-                    View::Starred | View::All => None,
+                    View::Starred | View::All | View::Scheduled => None,
                 };
                 let (at, id) = match after {
                     Some(Place(at, id)) => (at, id.as_uuid().as_bytes().to_vec()),
+                    // Sorts before every date.
+                    None if view == View::Scheduled => (String::new(), Vec::new()),
                     // Sorts after every date.
                     None => ("~".to_owned(), Vec::new()),
                 };
@@ -476,6 +506,7 @@ pub(crate) fn messages_of(
            AND CASE WHEN ?3 IS NULL THEN m.removed_at IS NULL
                ELSE EXISTS (SELECT 1 FROM mail_placements p
                             WHERE p.mailbox_id = ?3 AND p.message_id = m.id) END
+           AND NOT EXISTS (SELECT 1 FROM mail_drafts d WHERE d.message_id = m.id AND d.held = 1)
          ORDER BY m.received_at, m.id"
     ))?;
     let mut found = BTreeMap::new();
@@ -567,12 +598,22 @@ fn candidates(
             let mut find = tx.prepare_cached(&format!(
                 "{COLUMNS} m.thread_id = ?2 ORDER BY m.received_at, m.id"
             ))?;
+            // Scheduled's rows are their messages waiting to be sent, not
+            // the rest of their conversations.
+            let mut scheduled = tx.prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM mail_drafts WHERE message_id = ?1
+                                AND send_at IS NOT NULL AND held = 0)",
+            )?;
             for id in ids {
                 let before = found.len();
                 for row in find.query_map((owner.as_uuid(), id.as_uuid()), candidate)? {
                     let row = row?;
                     let shown = match removed {
                         Some(mailbox) => row.was.mailboxes.contains(&mailbox),
+                        None if view == View::Scheduled => {
+                            !row.removed
+                                && scheduled.query_row([row.was.id.as_uuid()], |row| row.get(0))?
+                        }
                         None => !row.removed,
                     };
                     if shown {

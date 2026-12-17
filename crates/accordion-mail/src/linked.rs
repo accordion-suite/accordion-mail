@@ -771,6 +771,12 @@ impl Store {
         let gone = self
             .db
             .write(move |tx| {
+                // Its signature goes with it.
+                tx.execute(
+                    "DELETE FROM mail_signatures WHERE owner_id = ?1 AND address =
+                         (SELECT address FROM mail_linked WHERE id = ?2 AND owner_id = ?1)",
+                    (owner.as_uuid(), id.as_uuid()),
+                )?;
                 let gone = tx.execute(
                     "DELETE FROM mail_linked WHERE id = ?1 AND owner_id = ?2",
                     (id.as_uuid(), owner.as_uuid()),

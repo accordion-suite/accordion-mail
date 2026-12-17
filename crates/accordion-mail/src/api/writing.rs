@@ -10,7 +10,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -19,6 +19,7 @@ use super::{MailState, attachment, bad_request, file_name, name_of, read};
 use crate::addresses::{Destination, Directory};
 use crate::compose::{File, Letter, content_type, escaped, quoted};
 use crate::drafts::{Answers, Draft, DraftFile, How, MAX_FILES_SIZE, NewFile, Outgoing, Saved};
+use crate::later::{self, Writing};
 use crate::message::{COMMAND, MAX_MESSAGE, Person, Read};
 use crate::show::{FORWARD, QUOTE_COMMAND, Quoted, picture_type};
 use crate::store::{Error, Message};
@@ -44,6 +45,9 @@ pub(super) fn routes() -> Router<MailState> {
         .route("/drafts/{id}/files/drive", post(add_from_drive))
         .route("/drafts/{id}/files/{number}", delete(remove_file))
         .route("/drafts/{id}/send", post(send))
+        .route("/drafts/{id}/cancel", post(cancel))
+        .route("/writing", get(writing).put(set_writing))
+        .route("/writing/signature", put(set_signature))
 }
 
 #[derive(Serialize)]
@@ -106,6 +110,9 @@ struct DraftView {
     #[serde(flatten)]
     draft: Draft,
     files: Vec<FileView>,
+    /// Why it wasn't sent when it was due, until it's changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<String>,
 }
 
 /// A file in a draft. What's in it is at `/messages/{draft}/parts/{number}`.
@@ -140,6 +147,7 @@ impl DraftView {
             id: saved.id,
             conversation: saved.thread,
             version: saved.version,
+            problem: saved.problem,
             draft: saved.draft,
             files: saved
                 .files
@@ -440,15 +448,24 @@ impl MailState {
 struct Send {
     /// The version that's sent: the last one saved.
     version: i64,
+    /// When it goes, as a browser writes a time, for one that waits until
+    /// then. Without it, it goes once the time to undo it has gone.
+    #[serde(default)]
+    at: Option<String>,
 }
 
 #[derive(Serialize)]
 struct SentView {
-    id: MessageId,
+    /// Its conversation.
     conversation: ThreadId,
+    /// When it goes, for one that waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_at: Option<String>,
 }
 
-/// `POST /drafts/{id}/send`: sends a draft.
+/// `POST /drafts/{id}/send`: sends a draft, once the time to undo it has
+/// gone, or at the time asked for. Everything that would stop it going is
+/// found now.
 async fn send(
     State(state): State<MailState>,
     Authenticated(me): Authenticated,
@@ -456,125 +473,286 @@ async fn send(
     Json(send): Json<Send>,
 ) -> Result<Json<SentView>, ApiError> {
     let owner = me.user.id;
-    let saved = state.store.draft(owner, id).await?;
-    if saved.version != send.version {
-        return Err(Error::DraftChanged.into());
+    let undo = state
+        .store
+        .db
+        .read(move |conn| later::writing(conn, owner))
+        .await
+        .map_err(Error::from)?
+        .undo_seconds;
+    let waits = send.at.is_some() || undo > 0;
+    let outgoing = state
+        .outgoing(&me.user, id, send.version, false, waits)
+        .await?;
+    if !waits {
+        let conversation = state.store.send(owner, outgoing).await?;
+        return Ok(Json(SentView {
+            conversation,
+            send_at: None,
+        }));
     }
-    let Draft {
-        mut to,
-        mut cc,
-        mut bcc,
-        subject,
-        mut html,
-        mut text,
-        answers,
-        from: chosen,
-    } = saved.draft;
-    state.addresses.remember().await?;
-    let directory = state.addresses.directory().await?;
-    let own = directory.of(&me.user);
-    // From an account elsewhere, it goes through that account's server.
-    let account = match chosen.filter(|chosen| !own.all.contains(chosen)) {
-        Some(chosen) => Some(state.store.account_at(owner, &chosen).await?.ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("{chosen} isn't one of your accounts anymore. Choose another From address."),
-            )
-        })?),
-        None => None,
-    };
-    let going = destinations(&directory, [&mut to, &mut cc, &mut bcc], account.is_some())?;
-    let mut files = Vec::new();
-    for file in saved.files {
-        let content_id = file.content_id(id);
-        // A picture that was taken out of the text again doesn't go.
-        if !file.inline || html.contains(&content_id) {
-            files.push((
-                file.inline,
-                File {
-                    contents: state.store.contents(file.hash).await?,
-                    name: file.name,
-                    content_type: file.content_type,
-                    content_id,
-                },
-            ));
-        }
-    }
-    let (pictures, attachments): (Vec<_>, Vec<_>) = files.into_iter().partition(|(it, _)| *it);
-    let mut pictures: Vec<File> = pictures.into_iter().map(|(_, file)| file).collect();
-
-    let mut answered = Vec::new();
-    if let Some(answers) = &answers {
-        let original = if answers.quote {
-            let (original, quote, quoted_pictures) = state.quote(owner, answers).await?;
-            put_under(&mut html, &mut text, answers, &quote);
-            pictures.extend(quoted_pictures);
-            Some(original)
-        } else {
-            state.store.message(owner, answers.message).await.ok()
-        };
-        if let Some(read) = original.as_ref().and_then(read) {
-            answered.clone_from(&read.replies_to);
-            answered.extend(read.message_id.clone());
-        }
-    }
-
-    let sent = MessageId::generate();
-    let mut from = own.person();
-    let mut host = directory.main().to_owned();
-    if let Some(account) = &account {
-        host = account
-            .address
-            .rsplit_once('@')
-            .map_or(host, |(_, domain)| domain.to_owned());
-        from = Person {
-            name: account.name.clone().or(from.name),
-            address: account.address.clone(),
-        };
-    }
-    let message_id = format!("{}@{host}", sent.as_uuid());
-    let contents = Letter {
-        id: message_id.clone(),
-        from: from.clone(),
-        to,
-        cc,
-        bcc,
-        subject,
-        answers: answered,
-        html,
-        text,
-        pictures,
-        attachments: attachments.into_iter().map(|(_, file)| file).collect(),
-        automatic: false,
-    }
-    .write();
-    if contents.len() as u64 > MAX_MESSAGE {
-        return Err(Error::TooLarge.into());
-    }
-    // Read once, for everyone who gets it.
-    let read = state.read_now(&contents).await;
-    let to_self = going.here.iter().any(|(one, _)| *one == owner);
-    let outgoing = Outgoing {
-        draft: id,
-        version: send.version,
-        id: sent,
-        contents,
-        read,
-        to: going
-            .here
-            .into_iter()
-            .filter(|(one, _)| *one != owner)
-            .collect(),
-        to_self,
-        from: from.address,
-        outside: going.outside,
-        via: account.map(|account| (account.id, message_id)),
-    };
-    let conversation = state.store.send(owner, outgoing).await?;
+    let conversation = state.store.draft(owner, id).await?.thread;
+    let send_at = state.store.hold(owner, id, send.version, send.at).await?;
     Ok(Json(SentView {
-        id: sent,
         conversation,
+        send_at: Some(send_at),
     }))
+}
+
+/// `POST /drafts/{id}/cancel`: makes a message that's waiting to be sent a
+/// draft again. One that's gone already is "not found".
+async fn cancel(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Path(id): Path<MessageId>,
+) -> Result<Json<DraftView>, ApiError> {
+    let owner = me.user.id;
+    match state.store.cancel_send(owner, id).await {
+        Err(Error::NoDraft) => {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "It's sent already."));
+        }
+        other => other?,
+    }
+    Ok(Json(DraftView::new(state.store.draft(owner, id).await?)))
+}
+
+impl MailState {
+    /// Makes the message a draft says, as it'd go now, and works out where
+    /// it goes. `due` for one that waited. With `checking`, it isn't read,
+    /// since it won't go yet.
+    pub(crate) async fn outgoing(
+        &self,
+        me: &accordion_core::identity::User,
+        id: MessageId,
+        version: i64,
+        due: bool,
+        checking: bool,
+    ) -> Result<Outgoing, ApiError> {
+        let owner = me.id;
+        let saved = self.store.draft(owner, id).await?;
+        if saved.version != version {
+            return Err(Error::DraftChanged.into());
+        }
+        let Draft {
+            mut to,
+            mut cc,
+            mut bcc,
+            subject,
+            mut html,
+            mut text,
+            answers,
+            from: chosen,
+            sign,
+        } = saved.draft;
+        self.addresses.remember().await?;
+        let directory = self.addresses.directory().await?;
+        let own = directory.of(me);
+        // From an account elsewhere, it goes through that account's server.
+        let account = match chosen.filter(|chosen| !own.all.contains(chosen)) {
+            Some(chosen) => Some(self.store.account_at(owner, &chosen).await?.ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "{chosen} isn't one of your accounts anymore. Choose another From address."
+                    ),
+                )
+            })?),
+            None => None,
+        };
+        let going = destinations(&directory, [&mut to, &mut cc, &mut bcc], account.is_some())?;
+        let mut files = Vec::new();
+        for file in saved.files {
+            let content_id = file.content_id(id);
+            // A picture that was taken out of the text again doesn't go.
+            if !file.inline || html.contains(&content_id) {
+                files.push((
+                    file.inline,
+                    File {
+                        contents: self.store.contents(file.hash).await?,
+                        name: file.name,
+                        content_type: file.content_type,
+                        content_id,
+                    },
+                ));
+            }
+        }
+        let (pictures, attachments): (Vec<_>, Vec<_>) = files.into_iter().partition(|(it, _)| *it);
+        let mut pictures: Vec<File> = pictures.into_iter().map(|(_, file)| file).collect();
+
+        // The signature goes under the text, over what it quotes.
+        if sign {
+            let address = account
+                .as_ref()
+                .map(|account| account.address.clone())
+                .unwrap_or_default();
+            let signatures = self
+                .store
+                .db
+                .read(move |conn| later::signatures(conn, owner))
+                .await
+                .map_err(Error::from)?;
+            if let Some(signature) = signatures.get(&address) {
+                later::sign(&mut html, &mut text, signature);
+            }
+        }
+
+        let mut answered = Vec::new();
+        if let Some(answers) = &answers {
+            let original = if answers.quote {
+                let (original, quote, quoted_pictures) = self.quote(owner, answers).await?;
+                put_under(&mut html, &mut text, answers, &quote);
+                pictures.extend(quoted_pictures);
+                Some(original)
+            } else {
+                self.store.message(owner, answers.message).await.ok()
+            };
+            if let Some(read) = original.as_ref().and_then(read) {
+                answered.clone_from(&read.replies_to);
+                answered.extend(read.message_id.clone());
+            }
+        }
+
+        let sent = MessageId::generate();
+        let mut from = own.person();
+        let mut host = directory.main().to_owned();
+        if let Some(account) = &account {
+            host = account
+                .address
+                .rsplit_once('@')
+                .map_or(host, |(_, domain)| domain.to_owned());
+            from = Person {
+                name: account.name.clone().or(from.name),
+                address: account.address.clone(),
+            };
+        }
+        let message_id = format!("{}@{host}", sent.as_uuid());
+        let contents = Letter {
+            id: message_id.clone(),
+            from: from.clone(),
+            to,
+            cc,
+            bcc,
+            subject,
+            answers: answered,
+            html,
+            text,
+            pictures,
+            attachments: attachments.into_iter().map(|(_, file)| file).collect(),
+            automatic: false,
+        }
+        .write();
+        if contents.len() as u64 > MAX_MESSAGE {
+            return Err(Error::TooLarge.into());
+        }
+        // Read once, for everyone who gets it.
+        let read = match checking {
+            true => None,
+            false => self.read_now(&contents).await,
+        };
+        let to_self = going.here.iter().any(|(one, _)| *one == owner);
+        Ok(Outgoing {
+            draft: id,
+            version,
+            id: sent,
+            contents,
+            read,
+            to: going
+                .here
+                .into_iter()
+                .filter(|(one, _)| *one != owner)
+                .collect(),
+            to_self,
+            from: from.address,
+            outside: going.outside,
+            via: account.map(|account| (account.id, message_id)),
+            due,
+        })
+    }
+}
+
+// How someone writes.
+
+#[derive(Serialize)]
+struct WritingView {
+    #[serde(flatten)]
+    writing: Writing,
+    /// The choices for how long sending can be undone, in seconds.
+    undo_choices: [u32; 5],
+    /// Signatures by address: "" for the person's own here.
+    signatures: std::collections::BTreeMap<String, String>,
+}
+
+/// `GET /writing`: how the person writes, with their signatures.
+async fn writing(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+) -> Result<Json<WritingView>, ApiError> {
+    let owner = me.user.id;
+    let (writing, signatures) = state
+        .store
+        .db
+        .read(move |conn| {
+            Ok::<_, Error>((
+                later::writing(conn, owner)?,
+                later::signatures(conn, owner)?,
+            ))
+        })
+        .await?;
+    Ok(Json(WritingView {
+        writing,
+        undo_choices: later::UNDO_CHOICES,
+        signatures,
+    }))
+}
+
+/// `PUT /writing`: how long sending can be undone, and whether answers are
+/// signed.
+async fn set_writing(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Json(writing): Json<Writing>,
+) -> Result<StatusCode, ApiError> {
+    later::set_writing(&state.store.db, me.user.id, writing)
+        .await?
+        .ok_or_else(|| bad_request("Choose one of the times for undoing."))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Signature {
+    /// An account elsewhere's address, or none for the person's own here.
+    #[serde(default)]
+    address: Option<String>,
+    /// Empty takes it away.
+    text: String,
+}
+
+/// `PUT /writing/signature`: the signature for one of the addresses the
+/// person sends from.
+async fn set_signature(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Json(signature): Json<Signature>,
+) -> Result<StatusCode, ApiError> {
+    let owner = me.user.id;
+    if signature.text.chars().count() > later::MAX_SIGNATURE {
+        return Err(bad_request("Signatures can be up to 10,000 characters."));
+    }
+    let address = match signature.address {
+        Some(address) => {
+            let address = address.trim().to_lowercase();
+            if state.store.account_at(owner, &address).await?.is_none() {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "That isn't one of your accounts.",
+                ));
+            }
+            address
+        }
+        None => String::new(),
+    };
+    later::set_signature(&state.store.db, owner, address, signature.text).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Who a message goes to, each once, however often they're named.

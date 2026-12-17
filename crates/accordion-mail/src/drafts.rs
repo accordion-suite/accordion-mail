@@ -119,6 +119,9 @@ pub struct Draft {
     /// elsewhere rather than their own here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// Whether the signature for its address goes under the text when
+    /// it's sent.
+    pub sign: bool,
 }
 
 /// The message a draft answers.
@@ -170,6 +173,8 @@ pub struct Saved {
     pub version: i64,
     pub draft: Draft,
     pub files: Vec<DraftFile>,
+    /// Why it wasn't sent when it was due, until it's changed.
+    pub problem: Option<String>,
 }
 
 /// A file to add to a draft.
@@ -201,6 +206,9 @@ pub(crate) struct Outgoing {
     pub outside: Vec<(Person, String)>,
     /// The account elsewhere it goes through, and its Message-ID.
     pub via: Option<(LinkedId, String)>,
+    /// Whether it waited to be sent ([`crate::later`]), rather than going
+    /// as soon as it was.
+    pub due: bool,
 }
 
 impl Draft {
@@ -339,6 +347,7 @@ impl Store {
                     version: 1,
                     draft,
                     files: Vec::new(),
+                    problem: None,
                 })
             })
             .await?;
@@ -365,6 +374,7 @@ impl Store {
         self.storage
             .store_for(owner, OWNER, &key, &message[..], move |tx, blob| {
                 check(tx, owner, id, Some(version))?;
+                crate::later::not_waiting(tx, id)?;
                 release_text(tx, id)?;
                 let modseq = next_modseq(tx, owner)?;
                 touch(tx, owner, id, modseq)?;
@@ -402,8 +412,9 @@ impl Store {
                     .execute((mailbox.as_uuid(), id.as_uuid(), uid))?;
                 }
                 tx.execute(
-                    "UPDATE mail_drafts SET version = ?2, key = ?3, source = ?4, sender = ?5
-                         WHERE message_id = ?1",
+                    "UPDATE mail_drafts SET version = ?2, key = ?3, source = ?4, sender = ?5,
+                         problem = NULL
+                     WHERE message_id = ?1",
                     (id.as_uuid(), next, stored, json(&draft), json(&from)),
                 )?;
                 show(tx, id)?;
@@ -419,18 +430,27 @@ impl Store {
         self.db
             .read(move |conn| {
                 check(conn, owner, id, None)?;
-                let (thread, version, source): (ThreadId, i64, String) = conn.query_row(
-                    "SELECT m.thread_id, d.version, d.source FROM mail_drafts d
-                     JOIN mail_messages m ON m.id = d.message_id WHERE d.message_id = ?1",
-                    [id.as_uuid()],
-                    |row| Ok((ThreadId::from_uuid(row.get(0)?), row.get(1)?, row.get(2)?)),
-                )?;
+                let (thread, version, source, problem): (ThreadId, i64, String, Option<String>) =
+                    conn.query_row(
+                        "SELECT m.thread_id, d.version, d.source, d.problem FROM mail_drafts d
+                         JOIN mail_messages m ON m.id = d.message_id WHERE d.message_id = ?1",
+                        [id.as_uuid()],
+                        |row| {
+                            Ok((
+                                ThreadId::from_uuid(row.get(0)?),
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                            ))
+                        },
+                    )?;
                 Ok(Saved {
                     id,
                     thread,
                     version,
                     draft: serde_json::from_str(&source).unwrap_or_default(),
                     files: files(conn, id)?,
+                    problem,
                 })
             })
             .await
@@ -477,7 +497,10 @@ impl Store {
         }
         // Before storing it, which takes a while for a large one.
         self.db
-            .read(move |conn| check(conn, owner, id, None))
+            .read(move |conn| {
+                check(conn, owner, id, None)?;
+                crate::later::not_waiting(conn, id)
+            })
             .await?;
         let key = new_key(id);
         let stored = key.clone();
@@ -487,6 +510,7 @@ impl Store {
             .storage
             .store_for(owner, OWNER, &key, &contents[..], move |tx, blob| {
                 check(tx, owner, id, None)?;
+                crate::later::not_waiting(tx, id)?;
                 let (count, taken): (i64, i64) = tx.query_row(
                     "SELECT count(*), coalesce(sum(size), 0) FROM mail_draft_files
                      WHERE message_id = ?1",
@@ -542,6 +566,7 @@ impl Store {
         self.db
             .write(move |tx| {
                 check(tx, owner, id, None)?;
+                crate::later::not_waiting(tx, id)?;
                 let key: String = tx
                     .query_row(
                         "DELETE FROM mail_draft_files WHERE message_id = ?1 AND number = ?2
@@ -588,6 +613,7 @@ impl Store {
             from,
             outside,
             via,
+            due,
         } = out;
         let thread = self
             .storage
@@ -601,15 +627,23 @@ impl Store {
                         return Err(Error::TooLarge);
                     }
                     check(tx, owner, draft, Some(version))?;
+                    crate::later::check_due(tx, draft, due)?;
                     let source: String = tx.query_row(
                         "SELECT source FROM mail_drafts WHERE message_id = ?1",
                         [draft.as_uuid()],
                         |row| row.get(0),
                     )?;
                     let source: Draft = serde_json::from_str(&source).unwrap_or_default();
+                    // A new message takes its draft's conversation, which
+                    // waiting showed. An answer finds its own by what it
+                    // answers and its subject.
+                    let thread = match source.answers {
+                        Some(_) => None,
+                        None => thread_of(tx, owner, draft)?,
+                    };
                     let insertion = Insert {
                         id,
-                        thread: ThreadId::generate(),
+                        thread: thread.unwrap_or_else(ThreadId::generate),
                         blob,
                         received: None,
                     };
@@ -761,7 +795,7 @@ fn thread_of(
 
 /// Whether `owner` can go on writing a draft: it's theirs, it isn't in
 /// Trash, and with `version`, nobody saved it since.
-fn check(
+pub(crate) fn check(
     conn: &rusqlite::Connection,
     owner: UserId,
     id: MessageId,

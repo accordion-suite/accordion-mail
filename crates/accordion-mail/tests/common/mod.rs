@@ -174,7 +174,8 @@ impl Server {
         self.start_mail().await;
     }
 
-    /// Signs `person` in, and returns what their requests carry.
+    /// Signs `person` in, and returns what their requests carry. What they
+    /// send goes at once: tests of undoing it choose a time to.
     pub async fn sign_in(&self, person: UserId) -> String {
         let (token, _) = self
             .services
@@ -182,7 +183,11 @@ impl Server {
             .create_session(person, Client::App, "Laptop", AuthMethod::Password)
             .await
             .unwrap();
-        format!("Bearer {}", token.as_str())
+        let bearer = format!("Bearer {}", token.as_str());
+        let at_once = serde_json::json!({ "undo_seconds": 0, "sign_answers": true });
+        self.send(Some(&bearer), "PUT", "/writing", Some(&at_once))
+            .await;
+        bearer
     }
 
     /// Sends one request, and returns the whole answer.

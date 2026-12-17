@@ -176,6 +176,16 @@ pub enum Error {
     #[error("This draft was changed in another window.")]
     DraftChanged,
 
+    #[error("This message is waiting to be sent. Cancel sending it first.")]
+    Waiting,
+
+    /// A waiting message that isn't due, or isn't waiting any more.
+    #[error("This message isn't due to be sent.")]
+    NotDue,
+
+    #[error("Choose a time in the next year.")]
+    SendAt,
+
     #[error("Attachments can take up to 40 MB in all. Share larger files from Drive instead.")]
     FilesTooLarge,
 
@@ -370,6 +380,9 @@ pub struct Store {
     pub(crate) reworded: Arc<Notify>,
     /// Rung when an account elsewhere may be due a look ([`crate::linked`]).
     pub(crate) fetching: Arc<Notify>,
+    /// Rung when a message waiting to be sent may be due sooner
+    /// ([`crate::later`]).
+    pub(crate) later: Arc<Notify>,
 }
 
 impl Store {
@@ -400,6 +413,7 @@ impl Store {
             index: words::open(services).await?,
             reworded: Arc::default(),
             fetching: Arc::default(),
+            later: Arc::default(),
         })
     }
 
@@ -1299,6 +1313,9 @@ pub(crate) fn arrange(
 
     match (was_removed, exclusive(&then)) {
         (None, Some(_)) => {
+            // A message waiting to be sent doesn't go from Trash or Spam,
+            // nor when it comes back.
+            crate::later::stop(tx, id)?;
             let came_from = serde_json::to_string(&now).expect("IDs are JSON");
             tx.execute(
                 concat!(

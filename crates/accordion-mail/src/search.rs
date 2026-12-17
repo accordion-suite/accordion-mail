@@ -269,8 +269,8 @@ fn walk(
                    FROM mail_placements p CROSS JOIN mail_messages m ON m.id = p.message_id"
                 .to_owned();
         }
-        (View::Starred | View::All, Some(_)) => {}
-        (View::Starred | View::All, None) => sql.push_str("mail_messages m"),
+        (View::Starred | View::All | View::Scheduled, Some(_)) => {}
+        (View::Starred | View::All | View::Scheduled, None) => sql.push_str("mail_messages m"),
     }
     sql.push_str(" WHERE m.owner_id = ?");
     values.push(bytes(owner.as_uuid().as_bytes()));
@@ -279,7 +279,7 @@ fn walk(
             sql.push_str(" AND p.mailbox_id = ?");
             values.push(bytes(id.as_uuid().as_bytes()));
         }
-        View::Starred | View::All => sql.push_str(" AND m.removed_at IS NULL"),
+        View::Starred | View::All | View::Scheduled => sql.push_str(" AND m.removed_at IS NULL"),
     }
     if wanted.unread {
         sql.push_str(" AND m.seen = 0");

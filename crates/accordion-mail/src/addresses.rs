@@ -307,6 +307,14 @@ impl Addresses {
 pub(crate) const SENDER: &str = "mail";
 
 impl Directory {
+    /// Someone's account, unless it's turned off.
+    pub(crate) fn user(&self, id: UserId) -> Option<User> {
+        self.people
+            .get(&id)
+            .filter(|known| !known.turned_off)
+            .map(|known| known.user.clone())
+    }
+
     /// What comes after the @ in new messages.
     pub(crate) fn main(&self) -> &str {
         self.domains

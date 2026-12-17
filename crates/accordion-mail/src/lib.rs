@@ -19,6 +19,7 @@ pub mod gmail;
 mod imap;
 mod importer;
 mod incoming;
+mod later;
 mod linked;
 mod maildir;
 pub mod message;
@@ -79,6 +80,7 @@ static MIGRATIONS: &[Migration] = &[
     importer::MIGRATION,
     tabs::MIGRATION,
     linked::MIGRATION,
+    later::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.
@@ -152,6 +154,7 @@ impl Module for Mail {
             let ears = incoming.ears();
             let state =
                 api::MailState::new(&services, store.clone(), addresses.clone(), ears.clone());
+            let later = later::Later::new(state.clone());
             let api = api::routes(state);
             if !domains::all(&services.db).await?.is_empty() {
                 // Other servers find this one by it, and send mail to it.
@@ -171,7 +174,8 @@ impl Module for Mail {
                         store.clone(),
                     )));
             let reader = reader::Reader::new(store, &services);
-            let (stopped, delivering, sending, indexing, reading, receiving, learning) = (
+            let (stopped, delivering, sending, indexing, reading, receiving, learning, waiting) = (
+                stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
@@ -194,6 +198,7 @@ impl Module for Mail {
                         reader.run(reading),
                         incoming.run(receiving),
                         learner.run(learning),
+                        later.run(waiting),
                         fetcher.run(stopping)
                     );
                     drop(importing);
