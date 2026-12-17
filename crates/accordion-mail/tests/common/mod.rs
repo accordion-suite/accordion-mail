@@ -88,7 +88,8 @@ async fn start_on(sandbox: &str, internet: Arc<dyn Internet>) -> Server {
         db.clone(),
         storage.clone(),
         events.clone(),
-        Takeout::new(takeout::Tools::installed("/nonexistent"), dir.path()),
+        // Gmail's mail is read in the sandbox too.
+        Takeout::new(takeout::Tools::installed(sandbox), dir.path()),
     )
     .await
     .unwrap();

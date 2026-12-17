@@ -1006,6 +1006,38 @@ fn label_name(name: &str) -> Result<String, Error> {
     Ok(name)
 }
 
+/// The label `name`, made with the ones it's nested in if it doesn't exist,
+/// for mail brought from elsewhere. `None` if the name can't be a label's,
+/// is a mailbox everyone has, or the person has as many labels as they can.
+pub(crate) fn label_named(
+    tx: &Transaction<'_>,
+    owner: UserId,
+    name: &str,
+) -> Result<Option<MailboxId>, Error> {
+    let Ok(name) = label_name(name) else {
+        return Ok(None);
+    };
+    if let Some(id) = mailbox_named(tx, owner, &name)? {
+        let is_label: bool = tx.query_row(
+            "SELECT role IS NULL FROM mail_mailboxes WHERE id = ?1",
+            [id.as_uuid()],
+            |row| row.get(0),
+        )?;
+        return Ok(is_label.then_some(id));
+    }
+    let parents = name.matches('/').count() as i64;
+    let labels: i64 = tx.query_row(
+        "SELECT count(*) FROM mail_mailboxes WHERE owner_id = ?1 AND role IS NULL",
+        [owner.as_uuid()],
+        |row| row.get(0),
+    )?;
+    if labels + parents + 1 > MAX_LABELS {
+        return Ok(None);
+    }
+    make_parents(tx, owner, &name)?;
+    Ok(Some(insert_mailbox(tx, owner, None, &name)?))
+}
+
 /// Makes the labels that `name` is nested in, if they don't exist.
 fn make_parents(tx: &Transaction<'_>, owner: UserId, name: &str) -> Result<(), Error> {
     for (end, _) in name.match_indices('/') {

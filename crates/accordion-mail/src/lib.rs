@@ -15,6 +15,8 @@ mod conversations;
 mod domains;
 mod drafts;
 mod frames;
+pub mod gmail;
+mod importer;
 mod incoming;
 mod maildir;
 pub mod message;
@@ -39,6 +41,7 @@ mod words;
 use std::ffi::{OsStr, OsString};
 
 use accordion_core::db::Migration;
+use accordion_core::takeout::Product;
 use accordion_module::{BoxFuture, Module, Routes, Services, StartError, Started, Stopping};
 
 pub use bell::Ringing;
@@ -69,10 +72,12 @@ static MIGRATIONS: &[Migration] = &[
     sts::MIGRATION,
     relay::MIGRATION,
     reports::MIGRATION,
+    importer::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.
 pub const COMMANDS: &[&str] = &[
+    gmail::COMMAND,
     message::COMMAND,
     message::PART_COMMAND,
     reports::COMMAND,
@@ -84,9 +89,12 @@ pub const COMMANDS: &[&str] = &[
 
 /// Answers the commands the server's program runs in the sandbox for Mail:
 /// reading a message and its words, showing or quoting it, taking a file
-/// out of it, and reading the reports in it. Returns the exit code, or `None` if `command` isn't one of Mail's.
+/// out of it, reading the reports in it, and reading Gmail's mail from
+/// Takeout. Returns the exit code, or `None` if `command` isn't one of
+/// Mail's.
 pub fn answer(command: &OsStr, args: impl Iterator<Item = OsString>) -> Option<i32> {
     match command.to_str()? {
+        gmail::COMMAND => Some(gmail::main(args)),
         message::COMMAND => Some(message::main()),
         message::PART_COMMAND => Some(message::part_main(args)),
         reports::COMMAND => Some(reports::main()),
@@ -98,6 +106,10 @@ pub fn answer(command: &OsStr, args: impl Iterator<Item = OsString>) -> Option<i
     }
 }
 
+/// What Mail converts from Google Takeout: Gmail. The server's program
+/// answers the sandbox's `takeout-read` with these.
+pub static TAKEOUT_PRODUCTS: [&dyn Product; 1] = [&gmail::Gmail];
+
 /// The Mail module. Add it to the server's list of modules.
 pub struct Mail;
 
@@ -108,6 +120,10 @@ impl Module for Mail {
 
     fn name(&self) -> &'static str {
         "Mail"
+    }
+
+    fn takeout_products(&self) -> &'static [&'static dyn Product] {
+        &TAKEOUT_PRODUCTS
     }
 
     /// Everyone's mail. Before Mail was first turned on, its tables don't
@@ -140,6 +156,13 @@ impl Module for Mail {
             let queue = queue::Queue::new(store.clone(), &services, addresses);
             let indexer = words::Indexer::new(store.clone(), &services);
             let learner = spam::Learner::new(store.db.clone());
+            // Gmail's mail from Takeout, while Mail is on.
+            let importing =
+                services
+                    .takeout
+                    .add_importer(std::sync::Arc::new(importer::GmailImporter::new(
+                        store.clone(),
+                    )));
             let reader = reader::Reader::new(store, &services);
             let (stopped, delivering, sending, indexing, reading, receiving, learning) = (
                 stopping.clone(),
@@ -165,6 +188,7 @@ impl Module for Mail {
                         incoming.run(receiving),
                         learner.run(learning)
                     );
+                    drop(importing);
                 })),
             })
         })
