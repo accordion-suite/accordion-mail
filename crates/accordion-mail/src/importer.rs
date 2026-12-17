@@ -27,6 +27,7 @@ use crate::store::{
     Error, Flag, Insert, Role, Store, arrange, ensure_account, insert, label_named, role_id,
     set_flag,
 };
+use crate::tabs::{self, Tab};
 use crate::{OWNER, drafts, threads};
 
 pub(crate) const MIGRATION: Migration = Migration {
@@ -353,7 +354,8 @@ impl Labels {
 enum Meaning {
     Mailbox(Role),
     Label(String),
-    Category(&'static str),
+    /// One of Gmail's categories, Primary too.
+    Category(Tab),
     Starred,
     Unread,
     Archived,
@@ -375,11 +377,12 @@ fn meaning(label: &str) -> Meaning {
         "archived" => Meaning::Archived,
         "starred" => Meaning::Starred,
         "unread" => Meaning::Unread,
-        "category promotions" => Meaning::Category("promotions"),
-        "category social" => Meaning::Category("social"),
-        "category updates" => Meaning::Category("updates"),
-        "category forums" => Meaning::Category("forums"),
-        "opened" | "important" | "category personal" | "category primary" => Meaning::Nothing,
+        "category promotions" => Meaning::Category(Tab::Promotions),
+        "category social" => Meaning::Category(Tab::Social),
+        "category updates" => Meaning::Category(Tab::Updates),
+        "category forums" => Meaning::Category(Tab::Forums),
+        "category personal" | "category primary" => Meaning::Category(Tab::Primary),
+        "opened" | "important" => Meaning::Nothing,
         lower if Role::ALL.iter().any(|role| role.as_str() == lower) => {
             Meaning::Label(format!("{label} (Gmail)"))
         }
@@ -419,7 +422,7 @@ fn keep_one(
 
     let mut boxes = BTreeSet::new();
     let (mut removed, mut category) = (None, None);
-    let (mut starred, mut unread, mut archived) = (false, false, false);
+    let (mut starred, mut unread, mut archived, mut own) = (false, false, false, false);
     for label in &found.labels {
         match meaning(label) {
             Meaning::Mailbox(role @ (Role::Spam | Role::Trash)) => removed = Some(role),
@@ -427,6 +430,7 @@ fn keep_one(
                 boxes.insert(role_id(tx, owner, role)?);
             }
             Meaning::Label(name) => {
+                own |= name == DRAFTS_LABEL || name == CHATS_LABEL;
                 if let Some(label) = labels.get(tx, owner, &name)? {
                     boxes.insert(label);
                 }
@@ -465,11 +469,17 @@ fn keep_one(
             &BTreeSet::new(),
         )?;
     }
-    if let Some(category) = category {
-        tx.execute(
-            "UPDATE mail_messages SET category = ?2 WHERE id = ?1",
-            (id.as_uuid(), category),
-        )?;
+    let tab = category.unwrap_or(Tab::Primary);
+    tabs::set(tx, id, tab)?;
+    // Gmail's categories teach the sorter what each tab is like, from mail
+    // the person got and kept, up to so many of each.
+    own |= boxes.contains(&sent);
+    if !own
+        && removed.is_none()
+        && !found.words.is_empty()
+        && tabs::learned_of(tx, owner, tab)? < tabs::IMPORT_TEACHES
+    {
+        tabs::learn_one(tx, owner, id, Some(tab), Some(&found.words))?;
     }
     if let Some(details) = &found.details {
         let details = details.clone().shortened();
@@ -503,7 +513,7 @@ mod tests {
     #[test]
     fn understands_gmails_labels() {
         assert_eq!(meaning("INBOX"), Meaning::Mailbox(Role::Inbox));
-        assert_eq!(meaning("Category Social"), Meaning::Category("social"));
+        assert_eq!(meaning("Category Social"), Meaning::Category(Tab::Social));
         assert_eq!(meaning("Important"), Meaning::Nothing);
         assert_eq!(
             meaning("Archive"),

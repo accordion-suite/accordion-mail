@@ -1005,11 +1005,334 @@ async fn mail_read_and_kept_for_a_week_is_learned_as_good() {
                 (learned["good"].clone(), learned["spam"].clone()),
                 (json!(1), json!(1))
             );
-            return;
+            // And it's learned as in the tab it was kept in.
+            for _ in 0..200 {
+                let tabs = ok(&server, &sam, "GET", "/tabs", None).await;
+                if tabs["learned"] != json!({}) {
+                    assert_eq!(tabs["learned"], json!({ "primary": 1 }));
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the kept message's tab was never learned");
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("the kept message was never learned");
+}
+
+/// A message from `from` at example.org, with headers of its own.
+fn sent_as(from: &str, subject: &str, headers: &str, text: &str) -> String {
+    format!(
+        "From: <{from}>\r\nTo: sam@example.com\r\nSubject: {subject}\r\n{headers}\
+         Date: Mon, 14 Dec 2026 10:00:00 +0800\r\nMessage-ID: <{subject}@example.org>\r\n\
+         \r\n{text}\r\n"
+    )
+}
+
+const ONE_CLICK: &str = "List-Unsubscribe: <https://shop.example/u>\r\n\
+                         List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n";
+const DISCUSSION: &str = "List-Id: <beans.lists.example.org>\r\n\
+                          List-Post: <mailto:beans@lists.example.org>\r\n";
+
+/// The subjects of the conversations in one of Sam's inbox tabs, once
+/// there are `count`.
+async fn in_tab(server: &Server, sam: &str, tab: &str, count: usize) -> Vec<String> {
+    let mut subjects = Vec::new();
+    for _ in 0..200 {
+        let found = ok(
+            server,
+            sam,
+            "GET",
+            &format!("/conversations?in=inbox&tab={tab}"),
+            None,
+        )
+        .await;
+        subjects = found["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["subject"].as_str().unwrap().to_owned())
+            .collect();
+        let read = found["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["preview"] != "");
+        if subjects.len() == count && read {
+            subjects.sort();
+            return subjects;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{tab} never had {count}: {subjects:?}");
+}
+
+async fn move_to(server: &Server, sam: &str, tab: &str, ids: Vec<Value>) -> Value {
+    let change = json!({ "in": "inbox", "conversations": ids, "change": "tab", "tab": tab });
+    ok(server, sam, "POST", "/changes", Some(change)).await
+}
+
+#[tokio::test]
+async fn mail_from_outside_is_sorted_into_tabs() {
+    let (world, server, _, org) = set_up().await;
+    let sam = server.sign_in(server.sam).await;
+    let owner = server.sam;
+    // Sam has written to the newsletter at news@.
+    ok(&server, &sam, "GET", "/mailboxes", None).await;
+    server
+        .services
+        .db
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO mail_known (owner_id, address, last_at) VALUES (?1, ?2, '2026-12-01')",
+                (owner.as_uuid(), "news@example.org"),
+            )
+        })
+        .await
+        .unwrap();
+    send_all(
+        &world,
+        &org,
+        &[
+            letter("Hello", GARDEN),
+            sent_as("deals@example.org", "Sale", ONE_CLICK, "Half off."),
+            sent_as("beans@example.org", "Beans", DISCUSSION, "Who has seeds?"),
+            sent_as(
+                "no-reply@example.org",
+                "Receipt",
+                "",
+                "Thanks for your order.",
+            ),
+            sent_as("news@example.org", "News", ONE_CLICK, "This week."),
+        ],
+    )
+    .await;
+    assert_eq!(in_tab(&server, &sam, "primary", 2).await, ["Hello", "News"]);
+    assert_eq!(in_tab(&server, &sam, "promotions", 1).await, ["Sale"]);
+    assert_eq!(in_tab(&server, &sam, "forums", 1).await, ["Beans"]);
+    assert_eq!(in_tab(&server, &sam, "updates", 1).await, ["Receipt"]);
+    assert_eq!(
+        in_tab(&server, &sam, "social", 0).await,
+        Vec::<String>::new()
+    );
+    listed(&server, &sam, "inbox", 5).await;
+
+    // The Inbox counts Primary's unread, and only Primary's mail rang.
+    let mailboxes = ok(&server, &sam, "GET", "/mailboxes", None).await;
+    assert_eq!(
+        mailboxes["tabs"],
+        json!({
+            "shown": ["promotions", "social", "updates", "forums"],
+            "unread": { "primary": 2, "promotions": 1, "updates": 1, "forums": 1 }
+        })
+    );
+    let inbox = mailboxes["mailboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|one| one["role"] == "inbox")
+        .unwrap();
+    assert_eq!(inbox["count"], 2);
+    let bell = ok(&server, &sam, "GET", "/bell", None).await;
+    let mut rang: Vec<&str> = bell
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one["subject"].as_str().unwrap())
+        .collect();
+    rang.sort();
+    assert_eq!(rang, ["Hello", "News"]);
+
+    // Moving a conversation, and undoing it.
+    let found = ok(
+        &server,
+        &sam,
+        "GET",
+        "/conversations?in=inbox&tab=promotions",
+        None,
+    )
+    .await;
+    let sale = found["conversations"][0]["id"].clone();
+    let undo = move_to(&server, &sam, "primary", vec![sale.clone()]).await;
+    assert_eq!(
+        in_tab(&server, &sam, "promotions", 0).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        in_tab(&server, &sam, "primary", 3).await,
+        ["Hello", "News", "Sale"]
+    );
+    let tabs = ok(&server, &sam, "GET", "/tabs", None).await;
+    assert_eq!(tabs["learned"], json!({ "primary": 1 }));
+    ok(&server, &sam, "POST", "/changes/undo", Some(undo)).await;
+    assert_eq!(in_tab(&server, &sam, "promotions", 1).await, ["Sale"]);
+    let tabs = ok(&server, &sam, "GET", "/tabs", None).await;
+    assert_eq!(tabs["learned"], json!({}), "an undone move is forgotten");
+
+    // A sender chosen for a tab goes there from now on, whatever it says.
+    ok(
+        &server,
+        &sam,
+        "PUT",
+        "/tabs/senders/Deals@example.org",
+        Some(json!({ "tab": "social" })),
+    )
+    .await;
+    send_all(
+        &world,
+        &org,
+        &[sent_as(
+            "deals@example.org",
+            "Another sale",
+            ONE_CLICK,
+            "More off.",
+        )],
+    )
+    .await;
+    assert_eq!(in_tab(&server, &sam, "social", 1).await, ["Another sale"]);
+    let tabs = ok(&server, &sam, "GET", "/tabs", None).await;
+    assert_eq!(
+        tabs["senders"],
+        json!([{ "address": "deals@example.org", "tab": "social" }])
+    );
+    ok(
+        &server,
+        &sam,
+        "DELETE",
+        "/tabs/senders/deals@example.org",
+        None,
+    )
+    .await;
+    let tabs = ok(&server, &sam, "GET", "/tabs", None).await;
+    assert_eq!(tabs["senders"], json!([]));
+
+    // A tab that's off shows in Primary, and none is no tabs at all.
+    let choose = json!({ "shown": ["promotions"] });
+    ok(&server, &sam, "PUT", "/tabs", Some(choose)).await;
+    assert_eq!(
+        in_tab(&server, &sam, "primary", 5).await,
+        ["Another sale", "Beans", "Hello", "News", "Receipt"]
+    );
+    let mailboxes = ok(&server, &sam, "GET", "/mailboxes", None).await;
+    assert_eq!(mailboxes["tabs"]["shown"], json!(["promotions"]));
+    ok(&server, &sam, "PUT", "/tabs", Some(json!({ "shown": [] }))).await;
+    let mailboxes = ok(&server, &sam, "GET", "/mailboxes", None).await;
+    let inbox = mailboxes["mailboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|one| one["role"] == "inbox")
+        .unwrap();
+    assert_eq!(
+        inbox["count"], 6,
+        "without tabs, the Inbox counts everything"
+    );
+    let (status, _) = server
+        .api(&sam, "GET", "/conversations?in=inbox&tab=elsewhere", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+const OFFER: &str = "Exclusive members offer: save on our spring collection, free shipping \
+                     this weekend only. Shop the collection now.";
+
+#[tokio::test]
+async fn the_sorter_learns_what_each_tab_is_like() {
+    let (world, server, _, org) = set_up().await;
+    let sam = server.sign_in(server.sam).await;
+    // Sam's garden club's list looks like Forums, but Sam moves it to
+    // Primary; shops' offers look like anyone's mail, but go to
+    // Promotions.
+    let club: Vec<String> = (0..10)
+        .map(|n| {
+            sent_as(
+                "club@example.org",
+                &format!("Garden {n}"),
+                DISCUSSION,
+                GARDEN,
+            )
+        })
+        .collect();
+    let offers: Vec<String> = (0..5)
+        .map(|n| sent_as("shop@example.org", &format!("Offer {n}"), "", OFFER))
+        .collect();
+    send_all(&world, &org, &club).await;
+    in_tab(&server, &sam, "forums", 10).await;
+    let found = ok(
+        &server,
+        &sam,
+        "GET",
+        "/conversations?in=inbox&tab=forums",
+        None,
+    )
+    .await;
+    let ids: Vec<Value> = found["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect();
+    move_to(&server, &sam, "primary", ids).await;
+    send_all(&world, &org, &offers).await;
+    in_tab(&server, &sam, "primary", 15).await;
+    let found = ok(
+        &server,
+        &sam,
+        "GET",
+        "/conversations?in=inbox&tab=primary",
+        None,
+    )
+    .await;
+    let ids: Vec<Value> = found["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["subject"].as_str().unwrap().starts_with("Offer"))
+        .map(|row| row["id"].clone())
+        .collect();
+    move_to(&server, &sam, "promotions", ids).await;
+    let tabs = ok(&server, &sam, "GET", "/tabs", None).await;
+    assert_eq!(tabs["learned"], json!({ "primary": 10, "promotions": 5 }));
+    assert_eq!(tabs["ready"], true);
+
+    // Now it sorts by what it learned, over what the headers say.
+    send_all(
+        &world,
+        &org,
+        &[
+            sent_as("club@example.org", "Garden news", DISCUSSION, GARDEN),
+            sent_as("shop@example.org", "Weekend offer", "", OFFER),
+        ],
+    )
+    .await;
+    assert_eq!(in_tab(&server, &sam, "promotions", 6).await.len(), 6);
+    let primary = in_tab(&server, &sam, "primary", 11).await;
+    assert!(primary.contains(&"Garden news".to_owned()), "{primary:?}");
+    assert_eq!(
+        in_tab(&server, &sam, "forums", 0).await,
+        Vec::<String>::new()
+    );
+
+    // Starting over leaves it to the headers again.
+    ok(&server, &sam, "DELETE", "/tabs/learned", None).await;
+    let tabs = ok(&server, &sam, "GET", "/tabs", None).await;
+    assert_eq!(
+        (tabs["learned"].clone(), tabs["ready"].clone()),
+        (json!({}), json!(false))
+    );
+    send_all(
+        &world,
+        &org,
+        &[sent_as(
+            "club@example.org",
+            "Garden later",
+            DISCUSSION,
+            GARDEN,
+        )],
+    )
+    .await;
+    assert_eq!(in_tab(&server, &sam, "forums", 1).await, ["Garden later"]);
 }
 
 /// A DMARC report about example.com, as Google sends one: mail from this

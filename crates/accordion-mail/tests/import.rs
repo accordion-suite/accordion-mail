@@ -238,6 +238,22 @@ fn set(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
 }
 
+/// How many messages of each tab the sorter learned.
+async fn learned(server: &common::Server, owner: UserId) -> Vec<(String, i64)> {
+    server
+        .services
+        .db
+        .read(move |conn| {
+            conn.prepare(
+                "SELECT tab, messages FROM mail_tab_counts WHERE owner_id = ?1 ORDER BY tab",
+            )?
+            .query_map([owner.as_uuid()], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn brings_gmail_with_its_labels_conversations_and_categories() {
     let server = common::start().await;
@@ -249,6 +265,17 @@ async fn brings_gmail_with_its_labels_conversations_and_categories() {
     assert!(
         text.contains("- 6 messages from Gmail, in Mail\n"),
         "{text}"
+    );
+
+    // Gmail's categories taught the inbox's sorter, from mail Sam got
+    // and kept: not what Sam sent, nor Spam or Trash.
+    assert_eq!(
+        learned(&server, sam).await,
+        [
+            ("primary".into(), 1),
+            ("promotions".into(), 1),
+            ("social".into(), 1)
+        ]
     );
 
     let all = kept(&server, sam).await;
@@ -366,6 +393,14 @@ async fn brings_gmail_with_its_labels_conversations_and_categories() {
         "{text}"
     );
     assert_eq!(kept(&server, sam).await.len(), 8);
+    assert_eq!(
+        learned(&server, sam).await,
+        [
+            ("primary".into(), 3),
+            ("promotions".into(), 1),
+            ("social".into(), 1)
+        ]
+    );
     let thread = server.store.thread(sam, sale.thread).await.unwrap();
     assert_eq!(thread.len(), 3);
     let archive = server

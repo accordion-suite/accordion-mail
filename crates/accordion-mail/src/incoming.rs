@@ -41,6 +41,7 @@ use crate::reports;
 use crate::smtp_in;
 use crate::spam::{self, MAX_WORDS};
 use crate::store::{Error, Insert, Role, Store, arrange, ensure_account, insert, role_id};
+use crate::tabs;
 
 pub(crate) const MIGRATION: Migration = Migration {
     version: 9,
@@ -629,11 +630,20 @@ impl Session {
                         verdict == Verdict::Pass,
                         &words,
                     )?;
+                // Its tab, for when it's in the Inbox, even from Spam.
+                let tab = tabs::sort(
+                    tx,
+                    owner,
+                    sender.as_deref(),
+                    verdict == Verdict::Pass,
+                    &words,
+                )?;
+                tabs::set(tx, id, tab)?;
                 if verdict == Verdict::Fail || filtered {
                     // Not spam puts it back in the Inbox.
                     let spam = BTreeSet::from([role_id(tx, owner, Role::Spam)?]);
                     arrange(tx, owner, id, &spam, &BTreeSet::new())?;
-                } else {
+                } else if tabs::rings(tx, owner, tab)? {
                     ring(tx, id)?;
                 }
                 note_arrival(

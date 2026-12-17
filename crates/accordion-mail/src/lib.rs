@@ -34,6 +34,7 @@ mod smtp_in;
 mod spam;
 mod store;
 mod sts;
+mod tabs;
 mod threads;
 mod tls;
 mod words;
@@ -50,6 +51,7 @@ pub use drafts::{Answers, Draft, How};
 pub use queue::{Undelivered, Waits};
 pub use search::{Found, Wanted, Who};
 pub use store::{Error, Flag, Mailbox, Message, New, READ_TRIES, Reading, Role, Store};
+pub use tabs::Tab;
 pub use tls::trust_for_tests;
 
 /// The name Mail's migrations are recorded under, and what it keeps in
@@ -73,6 +75,7 @@ static MIGRATIONS: &[Migration] = &[
     relay::MIGRATION,
     reports::MIGRATION,
     importer::MIGRATION,
+    tabs::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.

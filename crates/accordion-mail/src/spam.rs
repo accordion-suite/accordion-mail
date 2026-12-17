@@ -99,8 +99,23 @@ const EVERY: Duration = Duration::from_secs(60 * 60);
 
 // Reading words, in the sandbox.
 
-/// A message's words, as numbers: its subject, who it's from, where its
-/// links go, its files' kinds, and its text. Each kind has a prefix, so a
+/// The words for what a message's headers say of how it was sent.
+pub(crate) const HEADER_LIST: &str = "list-id";
+pub(crate) const HEADER_POST: &str = "list-post";
+pub(crate) const HEADER_UNSUBSCRIBE: &str = "list-unsubscribe";
+pub(crate) const HEADER_ONE_CLICK: &str = "one-click";
+pub(crate) const HEADER_FEEDBACK: &str = "feedback-id";
+pub(crate) const HEADER_BULK: &str = "bulk";
+pub(crate) const HEADER_AUTO: &str = "auto";
+pub(crate) const HEADER_NO_REPLY: &str = "no-reply";
+
+/// The number of one of those words.
+pub(crate) fn header_word(word: &str) -> u32 {
+    number("h", word)
+}
+
+/// A message's words, as numbers: its subject, who it's from, how it was
+/// sent, where its links go, its files' kinds, and its text. Each kind has a prefix, so a
 /// word in the subject counts apart from the same word in the text.
 pub(crate) fn words(contents: &[u8]) -> Vec<u32> {
     let Some(message) = MessageParser::default().parse(contents) else {
@@ -133,6 +148,48 @@ pub(crate) fn words(contents: &[u8]) -> Vec<u32> {
         && let Some((_, domain)) = reply.rsplit_once('@')
     {
         words.add("r", domain);
+    }
+    // What the headers say of how it was sent, which also tells an inbox
+    // tab ([`crate::tabs`]): to a list, in bulk, or by a machine.
+    let headers = message.headers();
+    let text = |name: &str| {
+        headers
+            .value(name)
+            .and_then(|value| value.as_text().map(|text| text.trim().to_ascii_lowercase()))
+    };
+    for (name, word) in [
+        ("List-Id", HEADER_LIST),
+        ("List-Unsubscribe", HEADER_UNSUBSCRIBE),
+        ("List-Unsubscribe-Post", HEADER_ONE_CLICK),
+        ("Feedback-ID", HEADER_FEEDBACK),
+    ] {
+        if headers.contains(name) {
+            words.add("h", word);
+        }
+    }
+    if headers.contains("List-Post") && text("List-Post").as_deref() != Some("no") {
+        words.add("h", HEADER_POST);
+    }
+    if matches!(
+        text("Precedence").as_deref(),
+        Some("bulk" | "list" | "junk")
+    ) {
+        words.add("h", HEADER_BULK);
+    }
+    if text("Auto-Submitted").is_some_and(|value| value != "no") {
+        words.add("h", HEADER_AUTO);
+    }
+    if let Some((user, _)) = from_address
+        .as_deref()
+        .and_then(|from| from.rsplit_once('@'))
+    {
+        let user = user.replace(['-', '_', '.'], "");
+        if ["noreply", "donotreply", "notification", "alert", "mailer"]
+            .iter()
+            .any(|part| user.contains(part))
+        {
+            words.add("h", HEADER_NO_REPLY);
+        }
     }
     let kinds: Vec<bool> = message
         .html_body()
@@ -263,7 +320,7 @@ pub(crate) fn to_blob(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_be_bytes()).collect()
 }
 
-fn from_blob(blob: &[u8]) -> Vec<u32> {
+pub(crate) fn from_blob(blob: &[u8]) -> Vec<u32> {
     blob.as_chunks::<4>()
         .0
         .iter()
@@ -571,8 +628,8 @@ pub(crate) async fn filtered(
     .await
 }
 
-/// Learns messages people read and kept for a week as good, and forgets
-/// words seen once long ago.
+/// Learns messages people read and kept for a week as good, and as in the
+/// inbox tab they were sorted into, and forgets words seen once long ago.
 pub(crate) struct Learner {
     db: Database,
 }
@@ -633,7 +690,9 @@ impl Learner {
             by_owner.entry(*owner).or_default().push(*id);
         }
         for (owner, ids) in by_owner {
-            learn(&self.db, owner, ids, false).await?;
+            learn(&self.db, owner, ids.clone(), false).await?;
+            // Kept where it was sorted, it's in the right tab too.
+            crate::tabs::learn_kept(&self.db, owner, ids).await?;
         }
         self.db
             .write(move |tx| {

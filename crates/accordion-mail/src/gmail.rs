@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::message::{self, MAX_MESSAGE, Read as Details};
+use crate::{spam, tabs};
 
 /// The command the server's program answers, with the file's entry and
 /// the export's parts as arguments, as core's import gives them.
@@ -92,6 +93,10 @@ pub(crate) struct Found {
     pub offset: u64,
     /// It was larger than Mail keeps, so it isn't sent.
     pub too_large: bool,
+    /// The first of its words, as the spam filter reads them, for teaching
+    /// the inbox's sorter what Gmail's categories are like.
+    #[serde(default)]
+    pub words: Vec<u32>,
 }
 
 /// Reads the `.mbox` file and sends each message to the server.
@@ -272,6 +277,11 @@ impl Current {
             details: message::read(&self.message),
             offset,
             too_large: false,
+            words: {
+                let mut words = spam::words(&self.message);
+                words.truncate(tabs::WORDS);
+                words
+            },
         };
         found(&about, &self.message)
     }

@@ -11,9 +11,10 @@ mod filter;
 mod receiving;
 mod relay;
 mod reports;
+mod tabs;
 mod writing;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use accordion_core::events::Events;
@@ -43,6 +44,7 @@ use crate::queue::{Undelivered, Waits};
 use crate::search::{Found, Wanted, Who};
 use crate::show::{self, Shown, picture_type};
 use crate::store::{Error, Flag, Message, Reading, Role, Store};
+use crate::tabs::Tab;
 
 /// How many conversations a page of a list has.
 const PAGE: usize = 50;
@@ -121,6 +123,7 @@ pub(crate) fn routes(state: MailState) -> Router {
         .merge(relay::routes())
         .merge(reports::routes())
         .merge(filter::routes())
+        .merge(tabs::routes())
         .with_state(state)
 }
 
@@ -165,6 +168,16 @@ struct MailboxesView {
     mailboxes: Vec<MailboxView>,
     /// How many days messages stay in Trash and Spam.
     trash_days: u32,
+    tabs: TabsView,
+}
+
+/// The Inbox's tabs.
+#[derive(Serialize)]
+struct TabsView {
+    /// The ones shown besides Primary, in order. None: tabs are off.
+    shown: Vec<Tab>,
+    /// How many conversations in each have unread mail.
+    unread: BTreeMap<Tab, u64>,
 }
 
 #[derive(Serialize)]
@@ -182,21 +195,37 @@ async fn mailboxes(
     State(state): State<MailState>,
     Authenticated(me): Authenticated,
 ) -> Result<Json<MailboxesView>, ApiError> {
-    let mailboxes = state
+    let owner = me.user.id;
+    let counted = state.store.counted(owner).await?;
+    let (shown, unread) = state
         .store
-        .counted(me.user.id)
-        .await?
+        .db
+        .read(move |conn| {
+            Ok::<_, Error>((
+                crate::tabs::shown(conn, owner)?,
+                crate::tabs::unread(conn, owner)?,
+            ))
+        })
+        .await?;
+    let mailboxes = counted
         .into_iter()
         .map(|mailbox| MailboxView {
             id: mailbox.id,
             role: mailbox.role.map(Role::as_str),
             name: mailbox.name,
-            count: mailbox.count,
+            // With tabs, the Inbox counts Primary's, as Gmail's does.
+            count: match mailbox.role {
+                Some(Role::Inbox) if !shown.is_empty() => {
+                    unread.get(&Tab::Primary).copied().unwrap_or(0)
+                }
+                _ => mailbox.count,
+            },
         })
         .collect();
     Ok(Json(MailboxesView {
         mailboxes,
         trash_days: state.storage.retention().await?.trash_days,
+        tabs: TabsView { shown, unread },
     }))
 }
 
@@ -334,6 +363,8 @@ struct ListQuery {
     /// Only with files attached.
     #[serde(default)]
     files: bool,
+    /// For the Inbox, the tab to list, while there are tabs.
+    tab: Option<String>,
 }
 
 impl ListQuery {
@@ -567,10 +598,16 @@ async fn conversations(
         })
         .map(|place| place.ok_or_else(|| bad_request("That isn't a place in a list.")))
         .transpose()?;
+    let tab = match &query.tab {
+        Some(name) if list.view == View::Mailbox(list.inbox) => {
+            Some(Tab::parse(name).ok_or_else(|| bad_request("Mail doesn't have that tab."))?)
+        }
+        _ => None,
+    };
     let (conversations, next) = if wanted.is_empty() {
         let (found, next) = state
             .store
-            .conversations(me.user.id, list.view, after, PAGE)
+            .conversations(me.user.id, list.view, tab, after, PAGE)
             .await?;
         let rows = found.into_iter();
         (
@@ -794,11 +831,13 @@ struct ChangeRequest {
     #[serde(default)]
     messages: Vec<MessageId>,
     /// "read", "unread", "star", "unstar", "archive", "inbox", "trash",
-    /// "spam", "restore", "label", "unlabel", "move", or "delete", which
+    /// "spam", "restore", "label", "unlabel", "move", "tab", or "delete", which
     /// deletes messages in Trash or Spam for good.
     change: String,
     /// For "label", "unlabel", and "move".
     label: Option<MailboxId>,
+    /// For "tab": the inbox tab to move them to.
+    tab: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -839,6 +878,13 @@ async fn change(
         "label" => Change::Label(label()?),
         "unlabel" => Change::Unlabel(label()?),
         "move" => Change::Move(label()?),
+        "tab" => Change::Tab(
+            request
+                .tab
+                .as_deref()
+                .and_then(Tab::parse)
+                .ok_or_else(|| bad_request("Choose a tab."))?,
+        ),
         "delete" => {
             state
                 .store
@@ -869,6 +915,18 @@ async fn change(
     {
         tracing::warn!(%err, "couldn't teach the spam filter");
     }
+    // And moving them between tabs teaches the sorter.
+    if let Change::Tab(tab) = change
+        && let Err(err) = crate::tabs::learn(
+            &state.store.db,
+            me.user.id,
+            was.iter().map(|one| one.id).collect(),
+            tab,
+        )
+        .await
+    {
+        tracing::warn!(%err, "couldn't teach the inbox's sorter");
+    }
     Ok(Json(Undoable { was }))
 }
 
@@ -879,11 +937,14 @@ async fn undo(
     Authenticated(me): Authenticated,
     Json(undo): Json<Undoable>,
 ) -> Result<StatusCode, ApiError> {
-    let ids = undo.was.iter().map(|one| one.id).collect();
+    let ids: Vec<MessageId> = undo.was.iter().map(|one| one.id).collect();
     state.store.undo(me.user.id, undo.was).await?;
     // A mark taken back is forgotten.
-    if let Err(err) = crate::spam::settle(&state.store.db, me.user.id, ids).await {
+    if let Err(err) = crate::spam::settle(&state.store.db, me.user.id, ids.clone()).await {
         tracing::warn!(%err, "couldn't teach the spam filter");
+    }
+    if let Err(err) = crate::tabs::settle(&state.store.db, me.user.id, ids).await {
+        tracing::warn!(%err, "couldn't teach the inbox's sorter");
     }
     Ok(StatusCode::NO_CONTENT)
 }

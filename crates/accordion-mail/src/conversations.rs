@@ -20,6 +20,7 @@ use crate::store::{
     Error, Flag, MESSAGE_COLUMNS, Message, Role, Store, arrange, delete, label, message_from,
     next_modseq, role_from, set_flag, touch,
 };
+use crate::tabs::{self, Tab};
 
 pub(crate) const MIGRATION: Migration = Migration {
     version: 4,
@@ -99,6 +100,8 @@ pub enum Change {
     /// Into a label, and out of the list they were chosen in. The person's
     /// own messages stay in Sent and Drafts.
     Move(MailboxId),
+    /// To another inbox tab: the messages in Inbox.
+    Tab(Tab),
 }
 
 /// How a message was before a change.
@@ -108,6 +111,9 @@ pub struct Was {
     pub mailboxes: BTreeSet<MailboxId>,
     pub seen: bool,
     pub starred: bool,
+    /// Its inbox tab. Left as it is when an undo doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<Tab>,
 }
 
 /// A message, as far as choosing what to change goes.
@@ -194,6 +200,7 @@ impl Store {
         &self,
         owner: UserId,
         view: View,
+        tab: Option<Tab>,
         after: Option<Place>,
         limit: usize,
     ) -> Result<(Vec<Conversation>, Option<Place>), Error> {
@@ -210,6 +217,8 @@ impl Store {
                          FROM mail_placements p JOIN mail_messages m ON m.id = p.message_id
                          WHERE p.mailbox_id = ?2 AND m.owner_id = ?1
                            AND (p.received_at, p.message_id) < (?3, ?4)
+                           AND (?6 IS NULL
+                                OR instr(?6, ',' || coalesce(m.category, 'primary') || ',') > 0)
                            AND NOT EXISTS (
                                SELECT 1 FROM mail_messages n INDEXED BY mail_messages_thread
                                CROSS JOIN mail_placements q
@@ -220,7 +229,7 @@ impl Store {
                     }
                     View::Starred => {
                         "SELECT m.thread_id, m.received_at, m.id FROM mail_messages m
-                         WHERE m.owner_id = ?1 AND ?2 IS NULL AND m.starred = 1
+                         WHERE m.owner_id = ?1 AND ?2 IS NULL AND ?6 IS NULL AND m.starred = 1
                            AND m.removed_at IS NULL AND (m.received_at, m.id) < (?3, ?4)
                            AND NOT EXISTS (
                                SELECT 1 FROM mail_messages n INDEXED BY mail_messages_thread
@@ -231,7 +240,7 @@ impl Store {
                     }
                     View::All => {
                         "SELECT m.thread_id, m.received_at, m.id FROM mail_messages m
-                         WHERE m.owner_id = ?1 AND ?2 IS NULL
+                         WHERE m.owner_id = ?1 AND ?2 IS NULL AND ?6 IS NULL
                            AND m.removed_at IS NULL AND (m.received_at, m.id) < (?3, ?4)
                            AND NOT EXISTS (
                                SELECT 1 FROM mail_messages n INDEXED BY mail_messages_thread
@@ -250,15 +259,25 @@ impl Store {
                     // Sorts after every date.
                     None => ("~".to_owned(), Vec::new()),
                 };
+                // A tab of the Inbox: the categories it shows.
+                let listed = match (view, tab) {
+                    (View::Mailbox(_), Some(tab)) => {
+                        Some(tabs::listed_in(tab, &tabs::shown(conn, owner)?))
+                    }
+                    _ => None,
+                };
                 let wanted = i64::try_from(limit + 1).unwrap_or(i64::MAX);
                 let mut found: Vec<(ThreadId, Place)> = conn
                     .prepare_cached(sql)?
-                    .query_map(params![owner.as_uuid(), mailbox, at, id, wanted], |row| {
-                        Ok((
-                            ThreadId::from_uuid(row.get(0)?),
-                            Place(row.get(1)?, MessageId::from_uuid(row.get(2)?)),
-                        ))
-                    })?
+                    .query_map(
+                        params![owner.as_uuid(), mailbox, at, id, wanted, listed],
+                        |row| {
+                            Ok((
+                                ThreadId::from_uuid(row.get(0)?),
+                                Place(row.get(1)?, MessageId::from_uuid(row.get(2)?)),
+                            ))
+                        },
+                    )?
                     .collect::<Result<_, _>>()?;
                 let more = found.len() > limit;
                 found.truncate(limit);
@@ -354,6 +373,7 @@ impl Store {
                             };
                             arrange(tx, owner, was.id, &[id].into(), &from)?;
                         }
+                        Change::Tab(tab) => tabs::set(tx, was.id, tab)?,
                     }
                 }
                 Ok::<_, Error>(picked)
@@ -379,6 +399,9 @@ impl Store {
                     touch(tx, owner, was.id, modseq)?;
                     set_flag(tx, was.id, Flag::Seen, was.seen)?;
                     set_flag(tx, was.id, Flag::Starred, was.starred)?;
+                    if let Some(tab) = was.tab {
+                        tabs::set(tx, was.id, tab)?;
+                    }
                     let then = &was.mailboxes & &known;
                     if then.is_empty() {
                         continue;
@@ -502,7 +525,8 @@ fn candidates(
 ) -> Result<Vec<Candidate>, Error> {
     const COLUMNS: &str = "SELECT m.id, m.thread_id, m.seen, m.starred, m.removed_at IS NOT NULL,
             (SELECT group_concat(hex(p.mailbox_id)) FROM mail_placements p
-             WHERE p.message_id = m.id)
+             WHERE p.message_id = m.id),
+            m.category
          FROM mail_messages m WHERE m.owner_id = ?1 AND ";
     let candidate = |row: &accordion_core::db::rusqlite::Row<'_>| {
         let mailboxes: Option<String> = row.get(5)?;
@@ -513,6 +537,9 @@ fn candidates(
                 mailboxes: crate::store::mailbox_ids(mailboxes.as_deref()),
                 seen: row.get(2)?,
                 starred: row.get(3)?,
+                tab: Some(Tab::of_category(
+                    row.get::<_, Option<String>>(6)?.as_deref(),
+                )),
             },
             removed: row.get(4)?,
         })
@@ -582,7 +609,9 @@ fn pick(
                 let newest = newest(&found);
                 found.retain(|one| newest.contains(&one.was.id));
             }
-            Change::Archive => found.retain(|one| one.was.mailboxes.contains(&inbox)),
+            Change::Archive | Change::Tab(_) => {
+                found.retain(|one| one.was.mailboxes.contains(&inbox));
+            }
             Change::Inbox | Change::Spam => {
                 let others: BTreeSet<ThreadId> = found
                     .iter()
@@ -601,6 +630,7 @@ fn pick(
         Change::Unstar => one.was.starred,
         Change::Restore => one.removed,
         Change::Unlabel(id) => one.was.mailboxes.contains(&id),
+        Change::Tab(tab) => one.was.tab != Some(tab),
         _ => true,
     });
     Ok(found.into_iter().map(|one| one.was).collect())
