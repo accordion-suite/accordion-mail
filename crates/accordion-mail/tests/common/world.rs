@@ -44,6 +44,9 @@ struct Inside {
     /// Whether other servers still see the records from before.
     behind: Option<BTreeMap<String, Vec<String>>>,
     mail_servers: HashMap<String, Vec<MailServer>>,
+    /// Whether the domains' name servers still answer with the MX records
+    /// from before, as for a few seconds after a change through an API.
+    mail_behind: Option<HashMap<String, Vec<MailServer>>>,
     addresses: HashMap<String, Vec<IpAddr>>,
     names: HashMap<IpAddr, String>,
     /// The port on this computer that stands for an address.
@@ -93,6 +96,12 @@ impl World {
 
     pub fn catch_up(&self) {
         self.change(|it| it.behind = None);
+    }
+
+    /// Has the name servers go on answering with the MX records as they
+    /// are now.
+    pub fn mail_falls_behind(&self) {
+        self.change(|it| it.mail_behind = Some(it.mail_servers.clone()));
     }
 
     pub fn fail(&self, name: &str, failing: bool) {
@@ -273,7 +282,13 @@ impl Internet for World {
     }
 
     fn mail_servers_now(&self, domain: &str) -> BoxFuture<Result<Vec<MailServer>, LookupError>> {
-        self.mail_servers(domain)
+        self.look(domain, |it| {
+            it.mail_behind
+                .as_ref()
+                .unwrap_or(&it.mail_servers)
+                .get(domain)
+                .cloned()
+        })
     }
 
     fn mail_records(&self, domain: &str) -> BoxFuture<Result<Vec<MailServer>, RecordsError>> {

@@ -66,12 +66,19 @@ impl MailState {
             self.internet.mail_records(&domain.name),
             self.internet.mail_servers_now(&domain.name),
         );
-        let managed = match records {
-            Ok(_) => true,
-            Err(RecordsError::NotManaged) => false,
+        let (managed, kept) = match records {
+            Ok(kept) => (true, Some(kept)),
+            Err(RecordsError::NotManaged) => (false, None),
             Err(RecordsError::Failed(why)) => {
                 return Err(ApiError::new(StatusCode::BAD_GATEWAY, why));
             }
+        };
+        // Where the DNS host keeps the records, they're what it has: its
+        // name servers take a few seconds to answer with a change just made,
+        // so asking them right after Receive mail here found none.
+        let served = match kept {
+            Some(kept) => Ok(kept),
+            None => served,
         };
         let mut servers = match served {
             Ok(servers) => servers,

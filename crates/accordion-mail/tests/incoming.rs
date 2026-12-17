@@ -441,8 +441,17 @@ async fn receiving_changes_the_mx_records_and_puts_them_back() {
     assert_eq!(status["mail_servers"][0]["service"], "Google");
     assert_eq!(status["port"], 25);
 
+    // The page shows the change at once, though the name servers don't
+    // answer with it yet.
+    world.mail_falls_behind();
     let status = ok(&server, &bearer, "POST", path, None).await;
     assert_eq!(status["seen"], true, "{status}");
+    assert_eq!(
+        status["mail_servers"].as_array().unwrap().len(),
+        1,
+        "{status}"
+    );
+    assert_eq!(status["mail_servers"][0]["host"], SENDER, "{status}");
     assert!(status["receiving_since"].is_string());
     let status = ok(&server, &bearer, "DELETE", path, None).await;
     assert_eq!(status["seen"], false);
