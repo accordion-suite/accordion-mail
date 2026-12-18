@@ -67,6 +67,7 @@ pub(crate) const MIGRATION: Migration = Migration {
             id BLOB PRIMARY KEY CHECK (length(id) = 16),
             owner_id BLOB NOT NULL REFERENCES mail_accounts (owner_id) ON DELETE CASCADE,
             -- NULL for a label.
+            -- [`crate::snooze`] lets it be 'snoozed' too.
             role TEXT CHECK (role IN ('inbox', 'drafts', 'sent', 'archive', 'spam', 'trash')),
             -- A label nested in another has both names, such as
             -- Work/Invoices.
@@ -183,6 +184,8 @@ pub enum Error {
     #[error("This message isn't due to be sent.")]
     NotDue,
 
+    /// A time to send a message at, or to snooze one until, that's past
+    /// or more than a year away.
     #[error("Choose a time in the next year.")]
     SendAt,
 
@@ -230,6 +233,9 @@ impl From<rusqlite::Error> for Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Inbox,
+    /// Conversations put away until a time the person chose
+    /// ([`crate::snooze`]).
+    Snoozed,
     Drafts,
     Sent,
     Archive,
@@ -238,8 +244,9 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Inbox,
+        Self::Snoozed,
         Self::Drafts,
         Self::Sent,
         Self::Archive,
@@ -250,6 +257,7 @@ impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Inbox => "inbox",
+            Self::Snoozed => "snoozed",
             Self::Drafts => "drafts",
             Self::Sent => "sent",
             Self::Archive => "archive",
@@ -265,6 +273,7 @@ impl Role {
     fn name(self) -> &'static str {
         match self {
             Self::Inbox => "Inbox",
+            Self::Snoozed => "Snoozed",
             Self::Drafts => "Drafts",
             Self::Sent => "Sent",
             Self::Archive => "Archive",
@@ -383,6 +392,9 @@ pub struct Store {
     /// Rung when a message waiting to be sent may be due sooner
     /// ([`crate::later`]).
     pub(crate) later: Arc<Notify>,
+    /// Rung when a snoozed conversation may be due back sooner
+    /// ([`crate::snooze`]).
+    pub(crate) snoozes: Arc<Notify>,
 }
 
 impl Store {
@@ -414,6 +426,7 @@ impl Store {
             reworded: Arc::default(),
             fetching: Arc::default(),
             later: Arc::default(),
+            snoozes: Arc::default(),
         })
     }
 
@@ -860,6 +873,7 @@ impl Store {
                 )?;
                 drafts::keep_details(tx, id, &read)?;
                 threads::join(tx, owner, id, &read, modseq)?;
+                crate::snooze::joined(tx, owner, id)?;
                 Ok::<_, Error>(Some(owner))
             })
             .await?;
@@ -1242,7 +1256,9 @@ pub(crate) fn set_flag(
     Ok(())
 }
 
-/// Works out which mailboxes a message ends up in, and puts it there.
+/// Works out which mailboxes a message ends up in, and puts it there. A
+/// message that comes into an Inbox brings back the rest of its
+/// conversation if it was snoozed.
 pub(crate) fn arrange(
     tx: &Transaction<'_>,
     owner: UserId,
@@ -1250,6 +1266,21 @@ pub(crate) fn arrange(
     add: &BTreeSet<MailboxId>,
     remove: &BTreeSet<MailboxId>,
 ) -> Result<(), Error> {
+    if arrange_only(tx, owner, id, add, remove)? {
+        crate::snooze::arrived(tx, owner, id)?;
+    }
+    Ok(())
+}
+
+/// [`arrange`], without waking anything. Returns whether the message came
+/// into an Inbox.
+pub(crate) fn arrange_only(
+    tx: &Transaction<'_>,
+    owner: UserId,
+    id: MessageId,
+    add: &BTreeSet<MailboxId>,
+    remove: &BTreeSet<MailboxId>,
+) -> Result<bool, Error> {
     let roles: Vec<(MailboxId, Option<Role>)> = tx
         .prepare_cached("SELECT id, role FROM mail_mailboxes WHERE owner_id = ?1")?
         .query_map([owner.as_uuid()], |row| {
@@ -1273,6 +1304,7 @@ pub(crate) fn arrange(
             .find(|role| role.is_exclusive() && ids.contains(&place(*role)))
     };
     let (inbox, archive) = (place(Role::Inbox), place(Role::Archive));
+    let snoozed = place(Role::Snoozed);
     // Each account elsewhere has an Inbox too.
     let mut inboxes = linked::inboxes(tx, owner)?;
     inboxes.insert(inbox);
@@ -1302,10 +1334,14 @@ pub(crate) fn arrange(
     } else {
         then = &(&now | add) - remove;
     }
-    if add.contains(&archive) {
-        then.retain(|id| !inboxes.contains(id));
+    // A message is in one of an Inbox, Snoozed, or Archive at a time.
+    if add.contains(&snoozed) {
+        then.retain(|id| !inboxes.contains(id) && *id != archive);
+    } else if add.contains(&archive) {
+        then.retain(|id| !inboxes.contains(id) && *id != snoozed);
     } else if !add.is_disjoint(&inboxes) {
         then.remove(&archive);
+        then.remove(&snoozed);
     }
     if then.is_empty() {
         then.insert(archive);
@@ -1316,7 +1352,13 @@ pub(crate) fn arrange(
             // A message waiting to be sent doesn't go from Trash or Spam,
             // nor when it comes back.
             crate::later::stop(tx, id)?;
-            let came_from = serde_json::to_string(&now).expect("IDs are JSON");
+            // A snoozed one comes back to its Inbox rather than to a snooze
+            // that may be long over.
+            let mut back = now.clone();
+            if back.remove(&snoozed) {
+                back.insert(linked::inbox_of(tx, id)?.unwrap_or(inbox));
+            }
+            let came_from = serde_json::to_string(&back).expect("IDs are JSON");
             tx.execute(
                 concat!(
                     "UPDATE mail_messages SET removed_at = ",
@@ -1352,7 +1394,7 @@ pub(crate) fn arrange(
         .execute((new.as_uuid(), id.as_uuid(), uid))?;
     }
     maildir::note(tx, owner, id)?;
-    Ok(())
+    Ok(now.is_disjoint(&inboxes) && !then.is_disjoint(&inboxes))
 }
 
 /// Deletes one message in Trash or Spam for good, with its contents. The

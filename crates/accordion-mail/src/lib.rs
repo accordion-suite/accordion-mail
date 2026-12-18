@@ -34,6 +34,7 @@ pub mod show;
 mod sign;
 mod smtp;
 mod smtp_in;
+mod snooze;
 mod spam;
 mod store;
 mod sts;
@@ -81,6 +82,7 @@ static MIGRATIONS: &[Migration] = &[
     tabs::MIGRATION,
     linked::MIGRATION,
     later::MIGRATION,
+    snooze::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.
@@ -173,8 +175,20 @@ impl Module for Mail {
                     .add_importer(std::sync::Arc::new(importer::GmailImporter::new(
                         store.clone(),
                     )));
+            let snoozes = snooze::Snoozes::new(store.clone());
             let reader = reader::Reader::new(store, &services);
-            let (stopped, delivering, sending, indexing, reading, receiving, learning, waiting) = (
+            let (
+                stopped,
+                delivering,
+                sending,
+                indexing,
+                reading,
+                receiving,
+                learning,
+                waiting,
+                snoozing,
+            ) = (
+                stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
@@ -199,6 +213,7 @@ impl Module for Mail {
                         incoming.run(receiving),
                         learner.run(learning),
                         later.run(waiting),
+                        snoozes.run(snoozing),
                         fetcher.run(stopping)
                     );
                     drop(importing);

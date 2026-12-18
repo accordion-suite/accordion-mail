@@ -475,6 +475,9 @@ struct ConversationView {
     /// When its soonest message waiting to be sent goes.
     #[serde(skip_serializing_if = "Option::is_none")]
     scheduled: Option<String>,
+    /// While it's snoozed, when it comes back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snoozed: Option<String>,
     labels: Vec<MailboxId>,
     /// Whether any of it is in Inbox, which a search shows.
     inbox: bool,
@@ -517,7 +520,8 @@ fn read(message: &Message) -> Option<&Read> {
 }
 
 impl ConversationView {
-    fn new(list: &List, conversation: Conversation, waiting: &HashMap<MessageId, String>) -> Self {
+    fn new(list: &List, conversation: Conversation, extra: &Extra) -> Self {
+        let waiting = &extra.waiting;
         let messages = &conversation.messages;
         let scheduled = messages
             .iter()
@@ -605,13 +609,14 @@ impl ConversationView {
                 _ => None,
             },
             scheduled,
+            snoozed: extra.snoozed.get(&conversation.id).cloned(),
             labels: list.labels(messages),
             inbox: list.in_inbox(messages),
             found: None,
         }
     }
 
-    fn found(list: &List, found: Found, waiting: &HashMap<MessageId, String>) -> Self {
+    fn found(list: &List, found: Found, extra: &Extra) -> Self {
         Self {
             found: Some(FoundView {
                 message: found.message,
@@ -624,7 +629,7 @@ impl ConversationView {
                         .collect()
                 }),
             }),
-            ..Self::new(list, found.conversation, waiting)
+            ..Self::new(list, found.conversation, extra)
         }
     }
 }
@@ -657,10 +662,15 @@ async fn conversations(
             .store
             .conversations(me.user.id, list.view, tab, after, PAGE)
             .await?;
-        let waiting = scheduled_in(&state, found.iter().map(|one| &one.messages)).await?;
+        let extra = Extra::of(
+            &state,
+            me.user.id,
+            found.iter().map(|one| (one.id, &one.messages)),
+        )
+        .await?;
         let rows = found.into_iter();
         (
-            rows.map(|one| ConversationView::new(&list, one, &waiting))
+            rows.map(|one| ConversationView::new(&list, one, &extra))
                 .collect(),
             next,
         )
@@ -669,11 +679,17 @@ async fn conversations(
             .store
             .find(me.user.id, list.view, wanted, after, PAGE)
             .await?;
-        let waiting =
-            scheduled_in(&state, found.iter().map(|one| &one.conversation.messages)).await?;
+        let extra = Extra::of(
+            &state,
+            me.user.id,
+            found
+                .iter()
+                .map(|one| (one.conversation.id, &one.conversation.messages)),
+        )
+        .await?;
         let rows = found.into_iter();
         (
-            rows.map(|one| ConversationView::found(&list, one, &waiting))
+            rows.map(|one| ConversationView::found(&list, one, &extra))
                 .collect(),
             next,
         )
@@ -682,6 +698,28 @@ async fn conversations(
         conversations,
         next: next.map(|Place(at, id)| format!("{at}_{id}")),
     }))
+}
+
+/// What list rows show besides their messages.
+struct Extra {
+    /// When each draft waiting until a time its writer chose goes.
+    waiting: HashMap<MessageId, String>,
+    /// When each snoozed conversation comes back.
+    snoozed: HashMap<ThreadId, String>,
+}
+
+impl Extra {
+    async fn of<'a>(
+        state: &MailState,
+        owner: UserId,
+        conversations: impl Iterator<Item = (ThreadId, &'a Vec<Message>)> + Clone,
+    ) -> Result<Self, ApiError> {
+        let threads = conversations.clone().map(|(id, _)| id).collect();
+        Ok(Self {
+            waiting: scheduled_in(state, conversations.map(|(_, messages)| messages)).await?,
+            snoozed: crate::snooze::until_of(&state.store.db, owner, threads).await?,
+        })
+    }
 }
 
 /// When each draft in these conversations goes, of those waiting until a
@@ -714,6 +752,9 @@ struct OpenView {
     labels: Vec<MailboxId>,
     /// Whether any of it is in Inbox.
     inbox: bool,
+    /// While it's snoozed, when it comes back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snoozed: Option<String>,
     /// Oldest first.
     messages: Vec<MessageView>,
 }
@@ -880,6 +921,9 @@ async fn conversation(
     let ids: Vec<MessageId> = messages.iter().map(|message| message.id).collect();
     let senders = crate::pictures::senders(&state.store.db, me.user.id).await?;
     let scheduled = scheduled_in(&state, std::iter::once(&messages)).await?;
+    let snoozed = crate::snooze::until_of(&state.store.db, me.user.id, vec![id])
+        .await?
+        .remove(&id);
     let marks = Marks {
         scheduled,
         failing: crate::incoming::failing(&state.store.db, ids.clone()).await?,
@@ -896,6 +940,7 @@ async fn conversation(
             .unwrap_or_default(),
         labels: list.labels(&messages),
         inbox: list.in_inbox(&messages),
+        snoozed,
         messages: messages
             .into_iter()
             .map(|message| MessageView::new(&list, message, &undelivered, &marks))
@@ -916,13 +961,16 @@ struct ChangeRequest {
     #[serde(default)]
     messages: Vec<MessageId>,
     /// "read", "unread", "star", "unstar", "archive", "inbox", "trash",
-    /// "spam", "restore", "label", "unlabel", "move", "tab", or "delete", which
-    /// deletes messages in Trash or Spam for good.
+    /// "spam", "restore", "label", "unlabel", "move", "tab", "snooze", or
+    /// "delete", which deletes messages in Trash or Spam for good.
     change: String,
     /// For "label", "unlabel", and "move".
     label: Option<MailboxId>,
     /// For "tab": the inbox tab to move them to.
     tab: Option<String>,
+    /// For "snooze", conversations only: when they come back, as
+    /// `2026-12-14T08:00:00.000Z`.
+    until: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -976,6 +1024,19 @@ async fn change(
                 .delete_chosen(me.user.id, list.view, chosen)
                 .await?;
             return Ok(Json(Undoable { was: Vec::new() }));
+        }
+        "snooze" => {
+            if matches!(chosen, Chosen::Messages(_)) {
+                return Err(bad_request("Choose conversations to snooze."));
+            }
+            let until = request
+                .until
+                .ok_or_else(|| bad_request("Choose when it comes back."))?;
+            let was = state
+                .store
+                .snooze(me.user.id, list.view, chosen, until)
+                .await?;
+            return Ok(Json(Undoable { was }));
         }
         _ => return Err(bad_request("Mail doesn't know that change.")),
     };

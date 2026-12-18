@@ -426,6 +426,7 @@ async fn put(
                 if let Some(read) = &read {
                     keep_details(tx, id, read)?;
                     threads::join(tx, owner, id, read, modseq)?;
+                    crate::snooze::joined(tx, owner, id)?;
                 }
                 Ok(())
             },

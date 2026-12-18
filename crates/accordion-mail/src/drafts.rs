@@ -657,6 +657,7 @@ impl Store {
                     if let Some(read) = &read {
                         keep_details(tx, id, read)?;
                         threads::join(tx, owner, id, read, modseq)?;
+                        crate::snooze::joined(tx, owner, id)?;
                     }
                     if let Some(answers) = source.answers
                         && thread_of(tx, owner, answers.message)?.is_some()

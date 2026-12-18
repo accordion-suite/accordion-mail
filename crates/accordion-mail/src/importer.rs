@@ -485,6 +485,7 @@ fn keep_one(
         let details = details.clone().shortened();
         drafts::keep_details(tx, id, &details)?;
         threads::join(tx, owner, id, &details, modseq)?;
+        crate::snooze::joined(tx, owner, id)?;
     }
     tx.prepare_cached(
         "INSERT OR IGNORE INTO mail_imported (owner_id, source, key) VALUES (?1, ?2, ?3)",

@@ -105,6 +105,9 @@ pub enum Change {
     Move(MailboxId),
     /// To another inbox tab: the messages in Inbox.
     Tab(Tab),
+    /// Into Snoozed, out of Inbox and Archive, until a time
+    /// ([`Store::snooze`]).
+    Snooze,
 }
 
 /// How a message was before a change.
@@ -357,9 +360,41 @@ impl Store {
         chosen: Chosen,
         change: Change,
     ) -> Result<Vec<Was>, Error> {
+        if change == Change::Snooze {
+            return Err(Error::SendAt);
+        }
+        self.changed(owner, view, chosen, change, None).await
+    }
+
+    /// Snoozes conversations chosen in one of `owner`'s lists until `at`,
+    /// a time as the browser writes it, and returns how each message that
+    /// moved was. Snoozing ones that are snoozed changes their time.
+    pub async fn snooze(
+        &self,
+        owner: UserId,
+        view: View,
+        chosen: Chosen,
+        at: String,
+    ) -> Result<Vec<Was>, Error> {
+        let was = self
+            .changed(owner, view, chosen, Change::Snooze, Some(at))
+            .await?;
+        self.snoozes.notify_one();
+        Ok(was)
+    }
+
+    async fn changed(
+        &self,
+        owner: UserId,
+        view: View,
+        chosen: Chosen,
+        change: Change,
+        until: Option<String>,
+    ) -> Result<Vec<Was>, Error> {
         let was = self
             .db
             .write(move |tx| {
+                let until = until.map(|at| crate::snooze::until(tx, &at)).transpose()?;
                 let inbox = role_mailbox(tx, owner, Role::Inbox)?;
                 if let Change::Label(id) | Change::Unlabel(id) | Change::Move(id) = change {
                     label(tx, owner, id)?;
@@ -369,6 +404,9 @@ impl Store {
                 let picked = pick(tx, owner, view, chosen, change, inbox, &inboxes)?;
                 if picked.is_empty() {
                     return Ok(picked);
+                }
+                if let Some(until) = &until {
+                    crate::snooze::keep(tx, owner, picked.iter().map(|was| was.id), until)?;
                 }
                 let modseq = next_modseq(tx, owner)?;
                 let to = |role| role_mailbox(tx, owner, role).map(|id| BTreeSet::from([id]));
@@ -412,6 +450,9 @@ impl Store {
                             arrange(tx, owner, was.id, &[id].into(), &from)?;
                         }
                         Change::Tab(tab) => tabs::set(tx, was.id, tab)?,
+                        Change::Snooze => {
+                            arrange(tx, owner, was.id, &to(Role::Snoozed)?, &none)?;
+                        }
                     }
                 }
                 Ok::<_, Error>(picked)
@@ -660,7 +701,30 @@ fn pick(
                 found.retain(|one| newest.contains(&one.was.id));
             }
             Change::Archive => {
-                found.retain(|one| !one.was.mailboxes.is_disjoint(inboxes));
+                let snoozed = role_mailbox(tx, owner, Role::Snoozed)?;
+                found.retain(|one| {
+                    !one.was.mailboxes.is_disjoint(inboxes) || one.was.mailboxes.contains(&snoozed)
+                });
+            }
+            // What's in an Inbox, Archive, or Snoozed, or for a conversation
+            // with only the person's own, what they sent.
+            Change::Snooze => {
+                let snoozed = role_mailbox(tx, owner, Role::Snoozed)?;
+                let archive = role_mailbox(tx, owner, Role::Archive)?;
+                let away = |one: &Candidate| {
+                    !one.was.mailboxes.is_disjoint(inboxes)
+                        || one.was.mailboxes.contains(&snoozed)
+                        || one.was.mailboxes.contains(&archive)
+                };
+                let some_away: BTreeSet<ThreadId> = found
+                    .iter()
+                    .filter(|one| away(one))
+                    .map(|one| one.thread)
+                    .collect();
+                found.retain(|one| {
+                    away(one)
+                        || (!some_away.contains(&one.thread) && one.was.mailboxes.contains(&own[0]))
+                });
             }
             Change::Tab(_) => {
                 found.retain(|one| one.was.mailboxes.contains(&inbox));

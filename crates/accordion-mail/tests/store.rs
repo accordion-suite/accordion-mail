@@ -189,6 +189,7 @@ async fn labels_and_flags_follow_to_the_maildir() {
         names,
         [
             "Inbox",
+            "Snoozed",
             "Drafts",
             "Sent",
             "Archive",
