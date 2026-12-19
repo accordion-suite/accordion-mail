@@ -42,7 +42,7 @@ pub(super) fn routes() -> Router<MailState> {
 const TRIED: &str = "gmail.com";
 
 /// The live hint that someone's addresses, or anyone's here, changed.
-const ADDRESSES_HINT: &str = "mail.addresses";
+pub(super) const ADDRESSES_HINT: &str = "mail.addresses";
 
 /// How long the page waits to hear whether mail gets out.
 const TRY_FOR: Duration = Duration::from_secs(20);

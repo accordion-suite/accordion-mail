@@ -8,6 +8,7 @@
 //! everything as hard links, for any program that reads one ([`maildir`]).
 
 mod addresses;
+mod aliases;
 mod api;
 mod bell;
 mod compose;
@@ -83,6 +84,7 @@ static MIGRATIONS: &[Migration] = &[
     linked::MIGRATION,
     later::MIGRATION,
     snooze::MIGRATION,
+    aliases::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.

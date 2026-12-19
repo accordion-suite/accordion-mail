@@ -8,6 +8,11 @@
 //! Names change, and addresses are written into messages for good. So Mail
 //! remembers every name the server has had, and every address someone has
 //! had at a domain. Mail to any of them still reaches them.
+//!
+//! People can also have aliases at a domain, groups can have addresses
+//! that reach every member, and a domain can have a catch-all
+//! ([`crate::aliases`]). Anything after a + reaches whoever has what's
+//! before it, so `sam+shop@` is Sam's.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -16,7 +21,7 @@ use accordion_core::db::rusqlite::{self, Transaction};
 use accordion_core::identity::{Identity, User};
 use accordion_core::sql_now;
 use accordion_module::{ApiError, Services};
-use accordion_types::UserId;
+use accordion_types::{GroupId, UserId};
 use tokio::sync::watch;
 
 use crate::domains::{self, plain_domain};
@@ -49,6 +54,8 @@ pub(crate) struct Local {
     pub address: String,
     /// Every address that reaches them, in lowercase.
     pub all: BTreeSet<String>,
+    /// Their aliases, which they can send from too.
+    pub aliases: Vec<String>,
 }
 
 impl Local {
@@ -64,6 +71,12 @@ impl Local {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Destination {
     Local(Local),
+    /// A group's address, which reaches everyone in it.
+    Group {
+        /// The group's name.
+        name: String,
+        members: Vec<Local>,
+    },
     /// The address is this server's, but nobody has it.
     Nobody,
     /// It's on another server, at this domain, as DNS has it.
@@ -88,6 +101,8 @@ pub(crate) struct Directory {
     /// Every name it has had.
     hosts: BTreeSet<String>,
     people: BTreeMap<UserId, Known>,
+    /// Every group, with its name and who's in it.
+    groups: HashMap<GroupId, (String, Vec<UserId>)>,
     /// The domains that are on, the main one first.
     domains: Vec<Names>,
 }
@@ -106,6 +121,12 @@ struct Names {
     receiving: bool,
     people: HashMap<String, UserId>,
     current: HashMap<UserId, String>,
+    /// People's aliases.
+    aliases: HashMap<String, UserId>,
+    /// Groups' addresses.
+    groups: HashMap<String, GroupId>,
+    /// Who gets mail for addresses nobody has, if anyone.
+    catch_all: Option<UserId>,
 }
 
 /// One address at a domain, for the admin.
@@ -125,6 +146,10 @@ impl Addresses {
             identity: services.identity.clone(),
             server: services.server_address.clone(),
         }
+    }
+
+    pub(crate) fn db(&self) -> &Database {
+        &self.db
     }
 
     /// The server's own name, as addresses have it.
@@ -178,6 +203,13 @@ impl Addresses {
                 (known.user.id, known)
             })
             .collect();
+        let groups: HashMap<GroupId, (String, Vec<UserId>)> = self
+            .identity
+            .groups()
+            .await?
+            .into_iter()
+            .map(|group| (group.id, (group.name, group.members)))
+            .collect();
         let (mut hosts, mut names) = self
             .db
             .read(|conn| {
@@ -191,9 +223,12 @@ impl Addresses {
         let missing = names.iter().any(|one| {
             people.keys().any(|id| !one.current.contains_key(id))
                 || one.people.values().any(|id| !people.contains_key(id))
+                || one.aliases.values().any(|id| !people.contains_key(id))
+                || one.groups.values().any(|id| !groups.contains_key(id))
         });
         if missing {
             let usernames = usernames(&people);
+            let group_ids: HashSet<GroupId> = groups.keys().copied().collect();
             let on: Vec<String> = names.iter().map(|one| one.domain.clone()).collect();
             names = self
                 .db
@@ -201,6 +236,7 @@ impl Addresses {
                     for domain in on {
                         fill(tx, &domain, &usernames)?;
                     }
+                    crate::aliases::forget(tx, &usernames, &group_ids)?;
                     self::names(tx)
                 })
                 .await
@@ -212,6 +248,7 @@ impl Addresses {
             host,
             hosts,
             people,
+            groups,
             domains: names,
         })
     }
@@ -274,6 +311,9 @@ impl Addresses {
         self.db
             .write(move |tx| {
                 for (_, name) in &wanted {
+                    if crate::aliases::is_alias(tx, &domain, name)? {
+                        return Err(Error::AliasTaken(format!("{name}@{domain}")));
+                    }
                     // Someone who isn't in `wanted` keeps theirs.
                     let holder: Option<UserId> = tx
                         .prepare_cached(
@@ -364,6 +404,7 @@ impl Directory {
             .iter()
             .map(|host| format!("{}@{host}", user.username))
             .collect();
+        let mut aliases = Vec::new();
         for names in &self.domains {
             all.extend(
                 names
@@ -372,6 +413,15 @@ impl Directory {
                     .filter(|(_, person)| **person == user.id)
                     .map(|(name, _)| format!("{name}@{}", names.domain)),
             );
+            let mut theirs: Vec<String> = names
+                .aliases
+                .iter()
+                .filter(|(_, person)| **person == user.id)
+                .map(|(name, _)| format!("{name}@{}", names.domain))
+                .collect();
+            theirs.sort();
+            all.extend(theirs.iter().cloned());
+            aliases.extend(theirs);
         }
         let at_domain = self.domains.first().and_then(|names| {
             let name = names.current.get(&user.id)?;
@@ -382,6 +432,7 @@ impl Directory {
             name: user.display_name.clone(),
             address: at_domain.unwrap_or_else(|| format!("{}@{}", user.username, self.host)),
             all,
+            aliases,
         }
     }
 
@@ -403,7 +454,7 @@ impl Directory {
             .domains
             .iter()
             .find(|names| names.domain == host)
-            .and_then(|names| names.people.get(name))
+            .and_then(|names| names.people.get(name).or_else(|| names.aliases.get(name)))
             .and_then(|id| self.people.get(id));
         at_domain.or_else(|| {
             self.hosts.contains(host).then(|| {
@@ -419,7 +470,152 @@ impl Directory {
     pub(crate) fn same_person(&self, address: &str) -> Option<BTreeSet<String>> {
         let address = address.trim().to_lowercase();
         let (name, host) = address.rsplit_once('@')?;
-        Some(self.of(&self.holder(name, host)?.user).all)
+        let known = self
+            .holder(name, host)
+            .or_else(|| self.holder(without_tag(name)?, host))?;
+        Some(self.of(&known.user).all)
+    }
+
+    /// The names of a domain that's on, if it is.
+    fn domain(&self, host: &str) -> Option<&Names> {
+        self.domains.iter().find(|names| names.domain == host)
+    }
+
+    /// Where mail to exactly `name@host` goes, if someone or a group here
+    /// has it.
+    fn reach(&self, name: &str, host: &str) -> Option<Destination> {
+        if let Some(known) = self.holder(name, host) {
+            // Someone who hasn't set a password yet finds it when they do.
+            // An account that's turned off takes no mail.
+            return Some(match known.turned_off {
+                true => Destination::Nobody,
+                false => Destination::Local(self.of(&known.user)),
+            });
+        }
+        let group = self.domain(host)?.groups.get(name)?;
+        let (group_name, members) = self.groups.get(group)?;
+        let members: Vec<Local> = members
+            .iter()
+            .filter_map(|id| self.people.get(id))
+            .filter(|known| !known.turned_off)
+            .map(|known| self.of(&known.user))
+            .collect();
+        Some(match members.is_empty() {
+            true => Destination::Nobody,
+            false => Destination::Group {
+                name: group_name.clone(),
+                members,
+            },
+        })
+    }
+
+    /// Who gets mail at `host` for addresses nobody has, while its mail
+    /// comes here.
+    fn catcher(&self, host: &str) -> Option<&Known> {
+        let names = self.domain(host).filter(|names| names.receiving)?;
+        self.people
+            .get(&names.catch_all?)
+            .filter(|known| !known.turned_off)
+    }
+
+    /// Whether `user` can send from `address` here, besides their own
+    /// address on the main domain: their address at another domain, one of
+    /// their aliases, or one their catch-all takes. Gives it in lowercase.
+    pub(crate) fn sends_from(&self, user: UserId, address: &str) -> Option<String> {
+        let address = address.trim().to_lowercase();
+        let (name, host) = address.rsplit_once('@')?;
+        let names = self.domain(host)?;
+        let theirs = names
+            .current
+            .get(&user)
+            .is_some_and(|current| current == name)
+            || names.aliases.get(name) == Some(&user)
+            || (is_address(name, host)
+                && self
+                    .catcher(host)
+                    .is_some_and(|known| known.user.id == user)
+                && self.reach(name, host).is_none()
+                && without_tag(name).is_none_or(|base| self.reach(base, host).is_none()));
+        theirs.then_some(address)
+    }
+
+    /// Every address `user` can choose to send from here besides their
+    /// own: their address at each other domain, then their aliases.
+    pub(crate) fn other_addresses(&self, user: &User) -> Vec<String> {
+        let own = self.of(user);
+        let mut found: Vec<String> = self
+            .domains
+            .iter()
+            .filter_map(|names| {
+                let name = names.current.get(&user.id)?;
+                Some(format!("{name}@{}", names.domain))
+            })
+            .filter(|address| *address != own.address)
+            .collect();
+        found.extend(own.aliases);
+        found
+    }
+
+    /// Every group address at the domains that are on, with its group's name,
+    /// that reaches `user`.
+    pub(crate) fn groups_of(&self, user: UserId) -> Vec<(String, String)> {
+        let mut found: Vec<(String, String)> = self
+            .domains
+            .iter()
+            .flat_map(|names| {
+                names.groups.iter().filter_map(move |(name, group)| {
+                    let (group_name, members) = self.groups.get(group)?;
+                    members
+                        .contains(&user)
+                        .then(|| (format!("{name}@{}", names.domain), group_name.clone()))
+                })
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Every group address at the domains that are on, with its group's
+    /// name, for anyone to write to.
+    pub(crate) fn group_addresses(&self) -> Vec<(String, String)> {
+        let mut found: Vec<(String, String)> = self
+            .domains
+            .iter()
+            .flat_map(|names| {
+                names.groups.iter().filter_map(move |(name, group)| {
+                    let (group_name, _) = self.groups.get(group)?;
+                    Some((format!("{name}@{}", names.domain), group_name.clone()))
+                })
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The domains where mail to an address nobody has reaches someone.
+    pub(crate) fn caught(&self) -> Vec<String> {
+        self.domains
+            .iter()
+            .filter(|names| self.catcher(&names.domain).is_some())
+            .map(|names| names.domain.clone())
+            .collect()
+    }
+
+    /// The domains whose catch-all reaches `user`.
+    pub(crate) fn catches_for(&self, user: UserId) -> Vec<String> {
+        self.domains
+            .iter()
+            .filter(|names| names.catch_all == Some(user))
+            .map(|names| names.domain.clone())
+            .collect()
+    }
+
+    /// The domains that are on, the main one first.
+    pub(crate) fn domains(&self) -> Vec<String> {
+        self.domains
+            .iter()
+            .map(|names| names.domain.clone())
+            .collect()
     }
 
     /// Where mail to an address goes.
@@ -431,12 +627,14 @@ impl Directory {
         else {
             return Destination::Invalid;
         };
-        match self.holder(name, host) {
-            // Someone who hasn't set a password yet finds it when they do.
-            // An account that's turned off takes no mail.
-            Some(known) if known.turned_off => return Destination::Nobody,
-            Some(known) => return Destination::Local(self.of(&known.user)),
-            None => {}
+        let found = self
+            .reach(name, host)
+            .or_else(|| self.reach(without_tag(name)?, host));
+        if let Some(found) = found {
+            return found;
+        }
+        if let Some(known) = self.catcher(host) {
+            return Destination::Local(self.of(&known.user));
         }
         if self.only_here().contains(host) {
             return Destination::Nobody;
@@ -462,13 +660,14 @@ fn usernames(people: &BTreeMap<UserId, Known>) -> Vec<(UserId, String)> {
 fn names(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Names>> {
     let mut found: Vec<Names> = conn
         .prepare_cached(
-            "SELECT name, receiving_at IS NOT NULL FROM mail_domains WHERE turned_on = 1
-             ORDER BY main DESC, name",
+            "SELECT name, receiving_at IS NOT NULL, catch_all FROM mail_domains
+             WHERE turned_on = 1 ORDER BY main DESC, name",
         )?
         .query_map([], |row| {
             Ok(Names {
                 domain: row.get(0)?,
                 receiving: row.get(1)?,
+                catch_all: row.get::<_, Option<uuid::Uuid>>(2)?.map(UserId::from_uuid),
                 ..Names::default()
             })
         })?
@@ -483,6 +682,16 @@ fn names(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Names>> {
                 names.current.insert(person, name.clone());
             }
             names.people.insert(name, person);
+        }
+        for (name, holder) in crate::aliases::at(conn, &names.domain)? {
+            match holder {
+                Holder::Person(person) => {
+                    names.aliases.insert(name, person);
+                }
+                Holder::Group(group) => {
+                    names.groups.insert(name, group);
+                }
+            }
         }
     }
     Ok(found)
@@ -500,6 +709,10 @@ fn fill(tx: &Transaction<'_>, domain: &str, people: &[(UserId, String)]) -> rusq
             Ok((row.get(0)?, UserId::from_uuid(row.get(1)?), row.get(2)?))
         })?
         .collect::<Result<_, _>>()?;
+    let aliases: HashSet<String> = crate::aliases::at(tx, domain)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
     for (name, person, is_current) in rows {
         if !people.iter().any(|(id, _)| *id == person) {
             tx.execute(
@@ -521,6 +734,7 @@ fn fill(tx: &Transaction<'_>, domain: &str, people: &[(UserId, String)]) -> rusq
             .chain((2..).map(|number| format!("{username}{number}")))
             .find(|name| {
                 !RESERVED.contains(&name.as_str())
+                    && !aliases.contains(name)
                     && taken.get(name).is_none_or(|holder| holder == person)
             })
             .expect("there's always another number");
@@ -542,7 +756,7 @@ fn give(tx: &Transaction<'_>, domain: &str, name: &str, person: UserId) -> rusql
 
 /// Checks what comes before the @ in an address someone gets. It keeps to
 /// what every mail program and website takes.
-fn check_name(name: &str) -> Result<(), Error> {
+pub(crate) fn check_name(name: &str) -> Result<(), Error> {
     if RESERVED.contains(&name) {
         return Err(Error::AddressReserved(name.to_owned()));
     }
@@ -558,6 +772,21 @@ fn check_name(name: &str) -> Result<(), Error> {
         true => Ok(()),
         false => Err(Error::AddressName),
     }
+}
+
+/// Who has an alias or a group's address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Holder {
+    Person(UserId),
+    Group(GroupId),
+}
+
+/// What comes before the + in a name such as `sam+shop`, which reaches
+/// whoever has `sam`.
+fn without_tag(name: &str) -> Option<&str> {
+    name.split_once('+')
+        .map(|(base, _)| base)
+        .filter(|base| !base.is_empty())
 }
 
 fn is_address(name: &str, host: &str) -> bool {

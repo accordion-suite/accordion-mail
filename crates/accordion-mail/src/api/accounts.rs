@@ -77,7 +77,7 @@ async fn add(
     Json(new): Json<NewAccount>,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
     let directory = state.addresses.directory().await?;
-    if let Destination::Local(_) = directory.find(&new.address) {
+    if let Destination::Local(_) | Destination::Group { .. } = directory.find(&new.address) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "That address is on this server, so its mail is in Mail already.",

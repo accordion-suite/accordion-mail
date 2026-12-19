@@ -213,6 +213,18 @@ pub enum Error {
     )]
     AddressName,
 
+    #[error("{0} is already taken. Choose a different address.")]
+    AliasTaken(String),
+
+    #[error(
+        "You can have up to {} aliases. Remove one, then try again.",
+        crate::aliases::MAX_ALIASES
+    )]
+    TooManyAliases,
+
+    #[error("That alias isn't here. It may have been removed.")]
+    NoAlias,
+
     #[error(transparent)]
     Storage(#[from] storage::Error),
 

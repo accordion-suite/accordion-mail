@@ -432,6 +432,90 @@ async fn postmaster_reaches_the_owner_and_nobody_else_is_made_up() {
 }
 
 #[tokio::test]
+async fn aliases_groups_and_catch_alls_take_mail_from_outside() {
+    let (world, server, alex, org) = set_up().await;
+    ok(
+        &server,
+        &alex,
+        "POST",
+        "/domains/example.com/receiving",
+        None,
+    )
+    .await;
+    let sam = server.sign_in(server.sam).await;
+    let kim = common::person(
+        &server.services.identity,
+        "kim",
+        accordion_types::Role::User,
+    )
+    .await;
+    let kim_bearer = server.sign_in(kim).await;
+    ok(
+        &server,
+        &sam,
+        "POST",
+        "/aliases",
+        Some(json!({ "address": "sam.lee@example.com" })),
+    )
+    .await;
+    let family = server
+        .services
+        .identity
+        .make_group("Family", &[server.alex, server.sam, kim])
+        .await
+        .unwrap();
+    let group = json!({ "name": "family", "group": family.id });
+    ok(
+        &server,
+        &alex,
+        "POST",
+        "/domains/example.com/aliases",
+        Some(group),
+    )
+    .await;
+
+    let mut client = Client::connect(&world, ORG).await;
+    client.say("EHLO mx.example.org").await;
+    let said = client.say("MAIL FROM:<lee@example.org>").await;
+    assert!(said.starts_with("250"));
+    let said = client.say("RCPT TO:<anyone@example.com>").await;
+    assert!(said.starts_with("550 5.1.1"), "{said}");
+    client.say("RSET").await;
+
+    let catch_all = json!({ "person": server.alex });
+    ok(
+        &server,
+        &alex,
+        "PUT",
+        "/domains/example.com/catch-all",
+        Some(catch_all),
+    )
+    .await;
+    // Sam is named twice and Alex twice, and each keeps one copy.
+    let to = [
+        "sam.lee@example.com",
+        "sam+news@example.com",
+        "family@example.com",
+        "anyone@example.com",
+    ];
+    let said = client
+        .send(
+            "lee@example.org",
+            &to,
+            &org.signed(&message("lee@example.org", "family@example.com", "Hi")),
+        )
+        .await;
+    assert!(said.iter().all(|line| line.starts_with("250")), "{said:?}");
+    assert_eq!(listed(&server, &sam, "inbox", 1).await.len(), 1);
+    assert_eq!(listed(&server, &alex, "inbox", 1).await.len(), 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(listed(&server, &sam, "inbox", 1).await[0]["messages"], 1);
+    assert_eq!(listed(&server, &alex, "inbox", 1).await[0]["messages"], 1);
+    // Kim is reached only through the group.
+    assert_eq!(listed(&server, &kim_bearer, "inbox", 1).await.len(), 1);
+}
+
+#[tokio::test]
 async fn receiving_changes_the_mx_records_and_puts_them_back() {
     let (world, server, bearer, _) = set_up().await;
     let path = "/domains/example.com/receiving";

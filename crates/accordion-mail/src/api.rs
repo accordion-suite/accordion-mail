@@ -6,6 +6,7 @@
 //! Spam), or a label's ID.
 
 mod accounts;
+mod aliases;
 mod bell;
 mod domains;
 mod filter;
@@ -126,15 +127,18 @@ pub(crate) fn routes(state: MailState) -> Router {
         .merge(filter::routes())
         .merge(tabs::routes())
         .merge(accounts::routes())
+        .merge(aliases::routes())
         .with_state(state)
 }
 
 impl From<Error> for ApiError {
     fn from(err: Error) -> Self {
         let status = match err {
-            Error::NotFound | Error::NoMailbox | Error::NoDraft | Error::NoDomain => {
-                StatusCode::NOT_FOUND
-            }
+            Error::NotFound
+            | Error::NoMailbox
+            | Error::NoDraft
+            | Error::NoDomain
+            | Error::NoAlias => StatusCode::NOT_FOUND,
             Error::LabelName
             | Error::TooManyPeople
             | Error::AddressName
@@ -146,6 +150,8 @@ impl From<Error> for ApiError {
             | Error::NotInTrash
             | Error::DomainTaken
             | Error::AddressTaken(_)
+            | Error::AliasTaken(_)
+            | Error::TooManyAliases
             | Error::DraftInTrash
             | Error::Waiting
             | Error::NotDue => StatusCode::CONFLICT,
@@ -799,6 +805,10 @@ struct MessageView {
     /// answer goes from.
     #[serde(skip_serializing_if = "Option::is_none")]
     account: Option<String>,
+    /// Another of the reader's addresses here that it came to, such as an
+    /// alias, which an answer goes from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer_from: Option<String>,
     /// For a draft waiting until a time its writer chose, when it goes.
     #[serde(skip_serializing_if = "Option::is_none")]
     send_at: Option<String>,
@@ -813,6 +823,8 @@ struct Marks {
     pictures_from: std::collections::HashSet<String>,
     /// The address of the account elsewhere each came through, if any.
     accounts: std::collections::HashMap<MessageId, String>,
+    /// The reader's other address here each came to, if any.
+    answer_from: HashMap<MessageId, String>,
     /// When each draft waiting until a time its writer chose goes.
     scheduled: HashMap<MessageId, String>,
 }
@@ -901,6 +913,7 @@ impl MessageView {
             pictures,
             version: show::VERSION,
             account: marks.accounts.get(&message.id).cloned(),
+            answer_from: marks.answer_from.get(&message.id).cloned(),
             send_at: marks.scheduled.get(&message.id).cloned(),
         }
     }
@@ -924,7 +937,21 @@ async fn conversation(
     let snoozed = crate::snooze::until_of(&state.store.db, me.user.id, vec![id])
         .await?
         .remove(&id);
+    let directory = state.addresses.directory().await?;
+    let own = directory.of(&me.user).address;
+    let answer_from = messages
+        .iter()
+        .filter_map(|message| {
+            let read = read(message)?;
+            let to = read.to.iter().chain(&read.cc);
+            let address = to
+                .filter_map(|person| directory.sends_from(me.user.id, &person.address))
+                .find(|address| *address != own)?;
+            Some((message.id, address))
+        })
+        .collect();
     let marks = Marks {
+        answer_from,
         scheduled,
         failing: crate::incoming::failing(&state.store.db, ids.clone()).await?,
         filtered: crate::spam::filtered(&state.store.db, ids.clone()).await?,

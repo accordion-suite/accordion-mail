@@ -61,6 +61,20 @@ struct PeopleView {
     /// People on other servers that the person has written to, the latest
     /// first.
     known: Vec<Person>,
+    /// The person's other addresses here they can send from, such as
+    /// aliases.
+    sends_from: Vec<String>,
+    /// Groups' addresses, which reach everyone in them.
+    groups: Vec<GroupAddress>,
+    /// Domains where an address nobody has still reaches someone.
+    caught: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct GroupAddress {
+    address: String,
+    /// The group's name.
+    name: String,
 }
 
 #[derive(Serialize)]
@@ -98,6 +112,13 @@ async fn people(
         outside: directory.sends_outside(),
         hosts: directory.only_here(),
         known: state.store.known(me.user.id).await?,
+        sends_from: directory.other_addresses(&me.user),
+        groups: directory
+            .group_addresses()
+            .into_iter()
+            .map(|(address, name)| GroupAddress { address, name })
+            .collect(),
+        caught: directory.caught(),
     }))
 }
 
@@ -547,8 +568,12 @@ impl MailState {
         self.addresses.remember().await?;
         let directory = self.addresses.directory().await?;
         let own = directory.of(me);
+        // One of the person's other addresses here, such as an alias.
+        let alias = chosen
+            .as_deref()
+            .and_then(|chosen| directory.sends_from(owner, chosen));
         // From an account elsewhere, it goes through that account's server.
-        let account = match chosen.filter(|chosen| !own.all.contains(chosen)) {
+        let account = match chosen.filter(|chosen| alias.is_none() && !own.all.contains(chosen)) {
             Some(chosen) => Some(self.store.account_at(owner, &chosen).await?.ok_or_else(|| {
                 ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -559,7 +584,12 @@ impl MailState {
             })?),
             None => None,
         };
-        let going = destinations(&directory, [&mut to, &mut cc, &mut bcc], account.is_some())?;
+        let going = destinations(
+            &directory,
+            owner,
+            [&mut to, &mut cc, &mut bcc],
+            account.is_some(),
+        )?;
         let mut files = Vec::new();
         for file in saved.files {
             let content_id = file.content_id(id);
@@ -615,6 +645,12 @@ impl MailState {
         let sent = MessageId::generate();
         let mut from = own.person();
         let mut host = directory.main().to_owned();
+        if let Some(alias) = alias {
+            host = alias
+                .rsplit_once('@')
+                .map_or(host, |(_, domain)| domain.to_owned());
+            from.address = alias;
+        }
         if let Some(account) = &account {
             host = account
                 .address
@@ -768,12 +804,15 @@ struct Going {
 /// where the message has none.
 fn destinations(
     directory: &Directory,
+    sender: accordion_types::UserId,
     lists: [&mut Vec<Person>; 3],
     through_account: bool,
 ) -> Result<Going, ApiError> {
     let refuse = |message: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message);
     let mut going = Going::default();
     let mut outside = BTreeSet::new();
+    // A group of only the sender still takes the message.
+    let mut grouped = false;
     for person in lists.into_iter().flatten() {
         let address = &person.address;
         match directory.find(address) {
@@ -784,6 +823,18 @@ fn destinations(
                 if !going.here.iter().any(|(id, _)| *id == local.id) {
                     going.here.push((local.id, person.clone()));
                 }
+            }
+            // Everyone in the group but the sender, who has it in Sent.
+            Destination::Group { name, members } => {
+                if person.name.is_none() {
+                    person.name = Some(name);
+                }
+                for member in members {
+                    if member.id != sender && !going.here.iter().any(|(id, _)| *id == member.id) {
+                        going.here.push((member.id, person.clone()));
+                    }
+                }
+                grouped = true;
             }
             // Mail there goes by the older rules, which have no way to
             // write it. Nearly no address is like that.
@@ -824,7 +875,7 @@ fn destinations(
             }
         }
     }
-    if going.here.is_empty() && going.outside.is_empty() {
+    if going.here.is_empty() && going.outside.is_empty() && !grouped {
         return Err(bad_request("Add someone to send this to."));
     }
     Ok(going)

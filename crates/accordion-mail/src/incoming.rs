@@ -462,7 +462,7 @@ impl Session {
             return Answer::reply(250, "2.1.5 OK");
         }
         match destination(&directory, address) {
-            Destination::Local(_) => Answer::reply(250, "2.1.5 OK"),
+            Destination::Local(_) | Destination::Group { .. } => Answer::reply(250, "2.1.5 OK"),
             Destination::Nobody => Answer::reply(550, "5.1.1 There's nobody at this address"),
             Destination::Outside(_) | Destination::Elsewhere => Answer::reply(
                 550,
@@ -504,8 +504,16 @@ impl Session {
                 tests.push(token);
             } else if is_reports(&directory, address) {
                 report = true;
-            } else if let Destination::Local(local) = destination(&directory, address) {
-                people.insert(local.id);
+            } else {
+                match destination(&directory, address) {
+                    Destination::Local(local) => {
+                        people.insert(local.id);
+                    }
+                    Destination::Group { members, .. } => {
+                        people.extend(members.iter().map(|member| member.id));
+                    }
+                    _ => {}
+                }
             }
         }
         if report && let Err(err) = self.read_reports(&envelope, &message).await {

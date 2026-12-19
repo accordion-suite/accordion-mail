@@ -115,8 +115,9 @@ pub struct Draft {
     /// The same text on its own.
     pub text: String,
     pub answers: Option<Answers>,
-    /// The address it goes from, if it's one of the person's accounts
-    /// elsewhere rather than their own here.
+    /// The address it goes from, if it isn't the person's own here: one of
+    /// their accounts elsewhere, or another address of theirs here, such as
+    /// an alias.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// Whether the signature for its address goes under the text when
