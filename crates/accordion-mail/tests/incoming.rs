@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use base64ct::{Base64, Encoding};
-use common::world::{HERE, World};
+use common::world::{HERE, Post, World};
 use common::{Server, start_in};
 use mail_auth::crypto::Ed25519Key;
 use mail_auth::dkim::DkimSigner;
@@ -513,6 +513,62 @@ async fn aliases_groups_and_catch_alls_take_mail_from_outside() {
     assert_eq!(listed(&server, &alex, "inbox", 1).await[0]["messages"], 1);
     // Kim is reached only through the group.
     assert_eq!(listed(&server, &kim_bearer, "inbox", 1).await.len(), 1);
+}
+
+#[tokio::test]
+async fn rules_run_on_mail_from_outside_but_spam_is_never_forwarded() {
+    let (world, server, _, org) = set_up().await;
+    world.mail_goes("gmail.com", &[(10, "mx.google.com")]);
+    let gmail = world
+        .serve("mx.google.com", "203.0.113.25", Post::default())
+        .await;
+    let sam = server.sign_in(server.sam).await;
+    let lee = json!({ "address": "lee@gmail.com" });
+    ok(&server, &sam, "POST", "/forwards", Some(lee)).await;
+    let asked = String::from_utf8_lossy(&gmail.took(1).await[0].message).into_owned();
+    // On a line of its own: a signature can have nine digits in a row.
+    let code = asked
+        .lines()
+        .map(str::trim)
+        .find(|line| line.len() == 9 && line.chars().all(|c| c.is_ascii_digit()))
+        .unwrap()
+        .to_owned();
+    let path = "/forwards/lee@gmail.com/confirm";
+    ok(&server, &sam, "POST", path, Some(json!({ "code": code }))).await;
+    let rule = json!({
+        "name": "From example.org",
+        "when": { "from": "example.org" },
+        "then": { "forward": "lee@gmail.com", "not_spam": true, "label": null },
+    });
+    ok(&server, &sam, "POST", "/rules", Some(rule)).await;
+
+    let mut client = Client::connect(&world, ORG).await;
+    client.say("EHLO mx.example.org").await;
+    let letter = org.signed(&message("lee@example.org", "sam@example.com", "Hello"));
+    let said = client
+        .send("lee@example.org", &["sam@example.com"], &letter)
+        .await;
+    assert!(said.last().unwrap().starts_with("250 "), "{said:?}");
+    // From somewhere example.org's mail doesn't come from, so it fails.
+    let mut client = Client::connect(&world, STRANGER).await;
+    client.say("EHLO pretender.example").await;
+    let fake = message("lee@example.org", "sam@example.com", "Urgent");
+    let said = client
+        .send("lee@example.org", &["sam@example.com"], &fake)
+        .await;
+    assert!(said.last().unwrap().starts_with("250 "), "{said:?}");
+
+    listed(&server, &sam, "inbox", 1).await;
+    // Never sending it to Spam doesn't take out what failed the checks.
+    let spam = listed(&server, &sam, "spam", 1).await;
+    assert_eq!(spam[0]["subject"], "Urgent");
+    let got = gmail.took(2).await.remove(1);
+    let text = String::from_utf8(got.message).unwrap();
+    assert!(text.contains("Subject: Hello"), "{text}");
+    assert!(text.contains("d=example.org"), "its own signature: {text}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.settle().await;
+    assert_eq!(gmail.took(2).await.len(), 2, "spam isn't forwarded");
 }
 
 #[tokio::test]

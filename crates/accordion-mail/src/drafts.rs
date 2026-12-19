@@ -660,6 +660,11 @@ impl Store {
                         threads::join(tx, owner, id, read, modseq)?;
                         crate::snooze::joined(tx, owner, id)?;
                     }
+                    // What comes to their own Inbox goes through their
+                    // rules, as anyone's does, but doesn't ring.
+                    if to_self {
+                        crate::rules::arrived(tx, owner, id, false)?;
+                    }
                     if let Some(answers) = source.answers
                         && thread_of(tx, owner, answers.message)?.is_some()
                     {
@@ -736,6 +741,7 @@ impl Store {
         self.outgoing.notify_one();
         self.leaving.notify_one();
         self.unread.notify_one();
+        self.ruled.notify_one();
         self.tell(owner);
         Ok(thread)
     }

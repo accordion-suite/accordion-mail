@@ -20,7 +20,6 @@ use accordion_types::{MessageId, ThreadId, UserId};
 
 use crate::OWNER;
 use crate::addresses::Addresses;
-use crate::bell::ring;
 use crate::compose::{Letter, without_bcc};
 use crate::drafts::keep_details;
 use crate::message::{Person, Read};
@@ -422,16 +421,19 @@ async fn put(
                 let modseq = insert(tx, owner, insertion)?;
                 let inbox = BTreeSet::from([role_id(tx, owner, Role::Inbox)?]);
                 arrange(tx, owner, id, &inbox, &BTreeSet::new())?;
-                ring(tx, id)?;
+                crate::rules::arrived(tx, owner, id, true)?;
                 if let Some(read) = &read {
                     keep_details(tx, id, read)?;
                     threads::join(tx, owner, id, read, modseq)?;
                     crate::snooze::joined(tx, owner, id)?;
                 }
-                Ok(())
+                Ok::<_, Error>(())
             },
         )
-        .await
+        .await?;
+    // One that came with what it says is ready for its rules now.
+    store.ruled.notify_one();
+    Ok(())
 }
 
 /// Takes a delivery out of the queue.

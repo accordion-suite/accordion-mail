@@ -34,10 +34,10 @@ use tokio::task::JoinSet;
 
 use crate::OWNER;
 use crate::addresses::{Addresses, Destination, Directory};
-use crate::bell::ring;
 use crate::domains::REPORTS;
 use crate::frames::{Answer, Ask, Envelope, FromReceiver, Hello, ToReceiver, Verdict, head};
 use crate::reports;
+use crate::rules;
 use crate::smtp_in;
 use crate::spam::{self, MAX_WORDS};
 use crate::store::{Error, Insert, Role, Store, arrange, ensure_account, insert, role_id};
@@ -647,13 +647,14 @@ impl Session {
                     &words,
                 )?;
                 tabs::set(tx, id, tab)?;
-                if verdict == Verdict::Fail || filtered {
+                let spam = verdict == Verdict::Fail || filtered;
+                if spam {
                     // Not spam puts it back in the Inbox.
                     let spam = BTreeSet::from([role_id(tx, owner, Role::Spam)?]);
                     arrange(tx, owner, id, &spam, &BTreeSet::new())?;
-                } else if tabs::rings(tx, owner, tab)? {
-                    ring(tx, id)?;
                 }
+                let rings = !spam && tabs::rings(tx, owner, tab)?;
+                rules::arrived(tx, owner, id, rings)?;
                 note_arrival(
                     tx,
                     id,

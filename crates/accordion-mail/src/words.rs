@@ -196,7 +196,7 @@ fn write_page(text: &mut String, page: &str) {
 /// `text` as the index keeps it: no longer than it needs, and without
 /// characters that can't be seen, which would split words, or mark the
 /// ones a search matched.
-fn cleaned(text: &str) -> String {
+pub(crate) fn cleaned(text: &str) -> String {
     let mut kept = String::with_capacity(text.len().min(MAX_TEXT));
     for c in text.chars() {
         if kept.len() >= MAX_TEXT {
@@ -434,6 +434,28 @@ fn keep(
         (id.as_uuid(), owner.as_uuid()),
     )?;
     let number = tx.last_insert_rowid();
+    let [subject, sender, recipients, files, text] = columns(read, text);
+    tx.prepare_cached(
+        "INSERT INTO words (rowid, subject, sender, recipients, files, text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute((number, subject, sender, recipients, files, text))?;
+    let mut address = tx.prepare_cached(
+        "INSERT INTO addresses (address, sender, id) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+    )?;
+    for person in &read.from {
+        address.execute((person.address.to_lowercase(), true, number))?;
+    }
+    for person in read.to.iter().chain(&read.cc).chain(&read.bcc) {
+        address.execute((person.address.to_lowercase(), false, number))?;
+    }
+    Ok(())
+}
+
+/// What the index's columns say of a message: its subject, sender,
+/// recipients, files' names, and `text`, which is cleaned already. Rules
+/// look at the same ([`crate::rules`]), so they find what search finds.
+pub(crate) fn columns(read: &Read, text: &str) -> [String; 5] {
     let named = |people: &mut dyn Iterator<Item = &Person>| -> String {
         people
             .map(|one| match &one.name {
@@ -443,35 +465,19 @@ fn keep(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let recipients = || read.to.iter().chain(&read.cc).chain(&read.bcc);
     let files: Vec<&str> = read
         .attachments
         .iter()
         .filter(|file| !file.shown)
         .filter_map(|file| file.name.as_deref())
         .collect();
-    tx.prepare_cached(
-        "INSERT INTO words (rowid, subject, sender, recipients, files, text)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )?
-    .execute((
-        number,
+    [
         cleaned(&read.subject),
         cleaned(&named(&mut read.from.iter())),
-        cleaned(&named(&mut recipients())),
+        cleaned(&named(&mut read.to.iter().chain(&read.cc).chain(&read.bcc))),
         cleaned(&files.join("\n")),
-        text,
-    ))?;
-    let mut address = tx.prepare_cached(
-        "INSERT INTO addresses (address, sender, id) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
-    )?;
-    for person in &read.from {
-        address.execute((person.address.to_lowercase(), true, number))?;
-    }
-    for person in recipients() {
-        address.execute((person.address.to_lowercase(), false, number))?;
-    }
-    Ok(())
+        text.to_owned(),
+    ]
 }
 
 /// Opens the index, empty or not.

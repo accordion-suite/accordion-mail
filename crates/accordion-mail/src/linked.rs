@@ -29,7 +29,6 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::OWNER;
-use crate::bell::ring;
 use crate::imap::{self, About, Failed, Folder, Server, Session};
 use crate::importer::gmail_thread;
 use crate::message::MAX_MESSAGE;
@@ -1779,8 +1778,14 @@ fn keep_one(
         "INSERT OR IGNORE INTO mail_imported (owner_id, source, key) VALUES (?1, ?2, ?3)",
     )?
     .execute((owner.as_uuid(), fetched.source, fetched.key))?;
-    if fetched.new && !seen && boxes.contains(&fetched.inbox) {
-        ring(tx, fetched.id)?;
+    // Only mail that came since the account was added runs through rules.
+    if fetched.new {
+        crate::rules::arrived(
+            tx,
+            owner,
+            fetched.id,
+            !seen && boxes.contains(&fetched.inbox),
+        )?;
     }
     Ok(())
 }

@@ -30,6 +30,7 @@ mod queue;
 mod reader;
 mod relay;
 mod reports;
+mod rules;
 mod search;
 pub mod show;
 mod sign;
@@ -42,6 +43,7 @@ mod sts;
 mod tabs;
 mod threads;
 mod tls;
+mod view;
 mod words;
 
 use std::ffi::{OsStr, OsString};
@@ -85,6 +87,8 @@ static MIGRATIONS: &[Migration] = &[
     later::MIGRATION,
     snooze::MIGRATION,
     aliases::MIGRATION,
+    rules::MIGRATION,
+    view::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.
@@ -166,7 +170,7 @@ impl Module for Mail {
                 ears.listen(true);
             }
             let outside = outside::Outside::new(store.clone(), &services, addresses.clone());
-            let queue = queue::Queue::new(store.clone(), &services, addresses);
+            let queue = queue::Queue::new(store.clone(), &services, addresses.clone());
             let indexer = words::Indexer::new(store.clone(), &services);
             let learner = spam::Learner::new(store.db.clone());
             let fetcher = linked::Fetcher::new(store.clone(), &services);
@@ -178,6 +182,7 @@ impl Module for Mail {
                         store.clone(),
                     )));
             let snoozes = snooze::Snoozes::new(store.clone());
+            let rules = rules::Rules::new(store.clone(), &services, addresses.clone());
             let reader = reader::Reader::new(store, &services);
             let (
                 stopped,
@@ -189,7 +194,9 @@ impl Module for Mail {
                 learning,
                 waiting,
                 snoozing,
+                ruling,
             ) = (
+                stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
@@ -216,6 +223,7 @@ impl Module for Mail {
                         learner.run(learning),
                         later.run(waiting),
                         snoozes.run(snoozing),
+                        rules.run(ruling),
                         fetcher.run(stopping)
                     );
                     drop(importing);

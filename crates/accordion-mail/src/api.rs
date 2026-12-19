@@ -13,6 +13,7 @@ mod filter;
 mod receiving;
 mod relay;
 mod reports;
+mod rules;
 mod tabs;
 mod writing;
 
@@ -38,6 +39,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 
 use crate::addresses::Addresses;
 use crate::conversations::{Change, Chosen, Conversation, MAX_CHANGED, Place, View, Was};
@@ -128,6 +130,7 @@ pub(crate) fn routes(state: MailState) -> Router {
         .merge(tabs::routes())
         .merge(accounts::routes())
         .merge(aliases::routes())
+        .merge(rules::routes())
         .with_state(state)
 }
 
@@ -138,11 +141,15 @@ impl From<Error> for ApiError {
             | Error::NoMailbox
             | Error::NoDraft
             | Error::NoDomain
-            | Error::NoAlias => StatusCode::NOT_FOUND,
+            | Error::NoAlias
+            | Error::NoRule
+            | Error::NoForward => StatusCode::NOT_FOUND,
             Error::LabelName
             | Error::TooManyPeople
             | Error::AddressName
-            | Error::AddressReserved(_) => StatusCode::BAD_REQUEST,
+            | Error::AddressReserved(_)
+            | Error::Rule(_)
+            | Error::WrongCode(_) => StatusCode::BAD_REQUEST,
             Error::LabelTaken
             | Error::TooManyLabels
             | Error::NotALabel
@@ -152,10 +159,16 @@ impl From<Error> for ApiError {
             | Error::AddressTaken(_)
             | Error::AliasTaken(_)
             | Error::TooManyAliases
+            | Error::TooManyRules
+            | Error::RulesChanged
+            | Error::NotConfirmed(_)
+            | Error::TooManyTries
+            | Error::TooManyForwards
             | Error::DraftInTrash
             | Error::Waiting
             | Error::NotDue => StatusCode::CONFLICT,
             Error::SendAt => StatusCode::UNPROCESSABLE_ENTITY,
+            Error::AskedRecently(_) => StatusCode::TOO_MANY_REQUESTS,
             Error::DraftChanged => StatusCode::PRECONDITION_FAILED,
             Error::TooLarge | Error::FilesTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Storage(err) => return err.into(),
@@ -404,6 +417,10 @@ struct ListQuery {
     files: bool,
     /// For the Inbox, the tab to list, while there are tabs.
     tab: Option<String>,
+    /// Each message on its own row, rather than conversations. A search,
+    /// or a list narrowed by its filters, lists conversations still.
+    #[serde(default)]
+    single: bool,
 }
 
 impl ListQuery {
@@ -452,6 +469,8 @@ impl ListQuery {
 #[derive(Serialize)]
 struct ConversationsView {
     conversations: Vec<ConversationView>,
+    /// Whether each row is one message, whose ID is the row's.
+    single: bool,
     /// Where the next page starts, if there is one.
     next: Option<String>,
 }
@@ -459,7 +478,11 @@ struct ConversationsView {
 /// A conversation, as a row in a list.
 #[derive(Serialize)]
 struct ConversationView {
-    id: ThreadId,
+    /// The conversation's, or with each message on its own, the message's.
+    id: Uuid,
+    /// With each message on its own, its conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread: Option<ThreadId>,
     subject: String,
     /// Who wrote in it, in the order they first did.
     people: Vec<Writer>,
@@ -578,7 +601,8 @@ impl ConversationView {
             })
             .unwrap_or_default();
         Self {
-            id: conversation.id,
+            id: conversation.id.as_uuid(),
+            thread: None,
             to,
             subject: messages
                 .iter()
@@ -663,10 +687,11 @@ async fn conversations(
         }
         _ => None,
     };
+    let single = query.single && wanted.is_empty();
     let (conversations, next) = if wanted.is_empty() {
         let (found, next) = state
             .store
-            .conversations(me.user.id, list.view, tab, after, PAGE)
+            .conversations(me.user.id, list.view, tab, after, PAGE, single)
             .await?;
         let extra = Extra::of(
             &state,
@@ -676,8 +701,17 @@ async fn conversations(
         .await?;
         let rows = found.into_iter();
         (
-            rows.map(|one| ConversationView::new(&list, one, &extra))
-                .collect(),
+            rows.map(|one| {
+                let message = one.messages.first().map(|message| message.id);
+                let thread = one.id;
+                let mut row = ConversationView::new(&list, one, &extra);
+                if let (true, Some(message)) = (single, message) {
+                    row.id = message.as_uuid();
+                    row.thread = Some(thread);
+                }
+                row
+            })
+            .collect(),
             next,
         )
     } else {
@@ -702,6 +736,7 @@ async fn conversations(
     };
     Ok(Json(ConversationsView {
         conversations,
+        single,
         next: next.map(|Place(at, id)| format!("{at}_{id}")),
     }))
 }
@@ -749,6 +784,9 @@ async fn scheduled_in<'a>(
 struct OpenQuery {
     #[serde(rename = "in")]
     list: String,
+    /// Whether the ID is a message's, to open on its own.
+    #[serde(default)]
+    single: bool,
 }
 
 #[derive(Serialize)]
@@ -925,11 +963,32 @@ impl MessageView {
 async fn conversation(
     State(state): State<MailState>,
     Authenticated(me): Authenticated,
-    Path(id): Path<ThreadId>,
+    Path(id): Path<Uuid>,
     Query(query): Query<OpenQuery>,
 ) -> Result<Json<OpenView>, ApiError> {
     let list = list(&state, me.user.id, &query.list).await?;
-    let messages = state.store.conversation(me.user.id, id, list.view).await?;
+    let (id, messages) = match query.single {
+        false => {
+            let id = ThreadId::from_uuid(id);
+            (
+                id,
+                state.store.conversation(me.user.id, id, list.view).await?,
+            )
+        }
+        true => {
+            let one = MessageId::from_uuid(id);
+            let thread = state.store.message(me.user.id, one).await?.thread;
+            let mut messages = state
+                .store
+                .conversation(me.user.id, thread, list.view)
+                .await?;
+            messages.retain(|message| message.id == one);
+            if messages.is_empty() {
+                return Err(Error::NotFound.into());
+            }
+            (thread, messages)
+        }
+    };
     let undelivered = state.store.undelivered(me.user.id, id).await?;
     let ids: Vec<MessageId> = messages.iter().map(|message| message.id).collect();
     let senders = crate::pictures::senders(&state.store.db, me.user.id).await?;

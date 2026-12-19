@@ -205,7 +205,8 @@ impl Store {
     }
 
     /// Up to `limit` of the conversations in one of `owner`'s lists, newest
-    /// first, after `after`. Returns where the rest start, if there's more.
+    /// first, after `after`, or with `single`, each message on its own.
+    /// Returns where the rest start, if there's more.
     pub async fn conversations(
         &self,
         owner: UserId,
@@ -213,6 +214,7 @@ impl Store {
         tab: Option<Tab>,
         after: Option<Place>,
         limit: usize,
+        single: bool,
     ) -> Result<(Vec<Conversation>, Option<Place>), Error> {
         self.db
             .read(move |conn| {
@@ -232,12 +234,12 @@ impl Store {
                            AND NOT EXISTS (SELECT 1 FROM mail_drafts d
                                            WHERE d.message_id = p.message_id
                                              AND d.send_at IS NOT NULL)
-                           AND NOT EXISTS (
+                           AND (?7 OR NOT EXISTS (
                                SELECT 1 FROM mail_messages n INDEXED BY mail_messages_thread
                                CROSS JOIN mail_placements q
                                    ON q.message_id = n.id AND q.mailbox_id = p.mailbox_id
                                WHERE n.owner_id = m.owner_id AND n.thread_id = m.thread_id
-                                 AND (q.received_at, q.message_id) > (p.received_at, p.message_id))
+                                 AND (q.received_at, q.message_id) > (p.received_at, p.message_id)))
                          ORDER BY p.received_at DESC, p.message_id DESC LIMIT ?5"
                     }
                     View::Starred => {
@@ -246,11 +248,11 @@ impl Store {
                            AND m.removed_at IS NULL AND (m.received_at, m.id) < (?3, ?4)
                            AND NOT EXISTS (SELECT 1 FROM mail_drafts d
                                            WHERE d.message_id = m.id AND d.held = 1)
-                           AND NOT EXISTS (
+                           AND (?7 OR NOT EXISTS (
                                SELECT 1 FROM mail_messages n INDEXED BY mail_messages_thread
                                WHERE n.owner_id = m.owner_id AND n.thread_id = m.thread_id
                                  AND n.starred = 1 AND n.removed_at IS NULL
-                                 AND (n.received_at, n.id) > (m.received_at, m.id))
+                                 AND (n.received_at, n.id) > (m.received_at, m.id)))
                          ORDER BY m.received_at DESC, m.id DESC LIMIT ?5"
                     }
                     View::All => {
@@ -259,11 +261,11 @@ impl Store {
                            AND m.removed_at IS NULL AND (m.received_at, m.id) < (?3, ?4)
                            AND NOT EXISTS (SELECT 1 FROM mail_drafts d
                                            WHERE d.message_id = m.id AND d.held = 1)
-                           AND NOT EXISTS (
+                           AND (?7 OR NOT EXISTS (
                                SELECT 1 FROM mail_messages n INDEXED BY mail_messages_thread
                                WHERE n.owner_id = m.owner_id AND n.thread_id = m.thread_id
                                  AND n.removed_at IS NULL
-                                 AND (n.received_at, n.id) > (m.received_at, m.id))
+                                 AND (n.received_at, n.id) > (m.received_at, m.id)))
                          ORDER BY m.received_at DESC, m.id DESC LIMIT ?5"
                     }
                     // The soonest first, each conversation by its soonest.
@@ -273,12 +275,12 @@ impl Store {
                          WHERE m.owner_id = ?1 AND ?2 IS NULL AND ?6 IS NULL
                            AND d.send_at IS NOT NULL AND d.held = 0 AND m.removed_at IS NULL
                            AND (d.send_at, m.id) > (?3, ?4)
-                           AND NOT EXISTS (
+                           AND (?7 OR NOT EXISTS (
                                SELECT 1 FROM mail_drafts e JOIN mail_messages n ON n.id = e.message_id
                                WHERE n.owner_id = m.owner_id AND n.thread_id = m.thread_id
                                  AND e.send_at IS NOT NULL AND e.held = 0
                                  AND n.removed_at IS NULL
-                                 AND (e.send_at, n.id) < (d.send_at, m.id))
+                                 AND (e.send_at, n.id) < (d.send_at, m.id)))
                          ORDER BY d.send_at, m.id LIMIT ?5"
                     }
                 };
@@ -304,7 +306,7 @@ impl Store {
                 let mut found: Vec<(ThreadId, Place)> = conn
                     .prepare_cached(sql)?
                     .query_map(
-                        params![owner.as_uuid(), mailbox, at, id, wanted, listed],
+                        params![owner.as_uuid(), mailbox, at, id, wanted, listed, single],
                         |row| {
                             Ok((
                                 ThreadId::from_uuid(row.get(0)?),
@@ -321,11 +323,21 @@ impl Store {
 
                 let threads: Vec<ThreadId> = found.iter().map(|(id, _)| *id).collect();
                 let mut messages = messages_of(conn, owner, &threads, view)?;
+                // Each message on its own row has only itself.
                 let conversations = found
                     .into_iter()
-                    .map(|(id, Place(at, _))| Conversation {
+                    .map(|(id, Place(at, message))| Conversation {
                         id,
-                        messages: messages.remove(&id).unwrap_or_default(),
+                        messages: match single {
+                            true => messages
+                                .get(&id)
+                                .into_iter()
+                                .flatten()
+                                .filter(|one| one.id == message)
+                                .cloned()
+                                .collect(),
+                            false => messages.remove(&id).unwrap_or_default(),
+                        },
                         at,
                     })
                     .collect();

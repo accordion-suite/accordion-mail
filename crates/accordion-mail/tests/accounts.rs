@@ -367,6 +367,34 @@ async fn another_accounts_mail_comes_to_its_own_inbox() {
     );
     assert_eq!(the_account(&server, &sam).await["brought"], 6);
 
+    // Its new mail runs through rules too, which keeps it out of the bell.
+    let rule = json!({
+        "name": "Sales",
+        "when": { "subject": "sale" },
+        "then": { "archive": true, "read": true },
+    });
+    ok(&server, &sam, "POST", "/rules", Some(rule)).await;
+    imap.put(
+        "INBOX",
+        &[],
+        &message("8@example.net", lee, "Big sale", "Today only"),
+    );
+    fetch(&server, &sam, &imap).await;
+    assert_eq!(the_account(&server, &sam).await["brought"], 7);
+    server.settle().await;
+    assert_eq!(subjects(&server, &sam, &inbox_id, 4).await.len(), 4);
+    let found = ok(&server, &sam, "GET", "/conversations?in=archive", None).await;
+    let sale = found["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["subject"] == "Big sale")
+        .cloned()
+        .expect("archived");
+    assert_eq!(sale["unread"], false);
+    let bell = ok(&server, &sam, "GET", "/bell", None).await;
+    assert!(!bell.to_string().contains("Big sale"), "{bell}");
+
     // Removed, its mail stays, and its Inbox becomes a label.
     let id = account["id"].as_str().unwrap();
     ok(&server, &sam, "DELETE", &format!("/accounts/{id}"), None).await;

@@ -48,6 +48,7 @@ pub(super) fn routes() -> Router<MailState> {
         .route("/drafts/{id}/cancel", post(cancel))
         .route("/writing", get(writing).put(set_writing))
         .route("/writing/signature", put(set_signature))
+        .route("/view", get(view).put(set_view))
 }
 
 #[derive(Serialize)]
@@ -925,4 +926,30 @@ fn put_under(html: &mut String, text: &mut String, answers: &Answers, quote: &Qu
             *text = format!("{over}{}\n\n{}", answers.intro.trim(), quote.text);
         }
     }
+}
+
+/// `GET /view`: how the person's Mail looks.
+async fn view(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+) -> Result<Json<crate::view::ViewSettings>, ApiError> {
+    let owner = me.user.id;
+    Ok(Json(
+        state
+            .store
+            .db
+            .read(move |conn| crate::view::view(conn, owner))
+            .await?,
+    ))
+}
+
+/// `PUT /view`: changes how it looks, in every browser they use.
+async fn set_view(
+    State(state): State<MailState>,
+    Authenticated(me): Authenticated,
+    Json(view): Json<crate::view::ViewSettings>,
+) -> Result<StatusCode, ApiError> {
+    crate::view::set_view(&state.store.db, me.user.id, view).await?;
+    state.store.hint(crate::view::HINT, me.user.id);
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -225,6 +225,43 @@ pub enum Error {
     #[error("That alias isn't here. It may have been removed.")]
     NoAlias,
 
+    #[error("That rule isn't here. It may have been deleted.")]
+    NoRule,
+
+    #[error(
+        "You can have up to {} rules. Delete some, then try again.",
+        crate::rules::MAX_RULES
+    )]
+    TooManyRules,
+
+    /// A rule, or a forwarding address, that can't be kept as it is.
+    #[error("{0}")]
+    Rule(String),
+
+    #[error("Your rules changed in another window. Try again.")]
+    RulesChanged,
+
+    #[error("{0} hasn't confirmed forwarding yet. Enter the code that was sent there first.")]
+    NotConfirmed(String),
+
+    #[error("That code isn't right. Check the message sent to {0}, then try again.")]
+    WrongCode(String),
+
+    #[error("That code was tried too many times. Send a new one.")]
+    TooManyTries,
+
+    #[error(
+        "You can forward to up to {} addresses. Remove one, then try again.",
+        crate::rules::MAX_FORWARDS
+    )]
+    TooManyForwards,
+
+    #[error("A code was sent to {0} a moment ago. Wait a minute, then try again.")]
+    AskedRecently(String),
+
+    #[error("That address isn't one you forward to. It may have been removed.")]
+    NoForward,
+
     #[error(transparent)]
     Storage(#[from] storage::Error),
 
@@ -407,6 +444,9 @@ pub struct Store {
     /// Rung when a snoozed conversation may be due back sooner
     /// ([`crate::snooze`]).
     pub(crate) snoozes: Arc<Notify>,
+    /// Rung when new messages may be ready for their rules
+    /// ([`crate::rules`]).
+    pub(crate) ruled: Arc<Notify>,
 }
 
 impl Store {
@@ -439,6 +479,7 @@ impl Store {
             fetching: Arc::default(),
             later: Arc::default(),
             snoozes: Arc::default(),
+            ruled: Arc::default(),
         })
     }
 
@@ -657,6 +698,7 @@ impl Store {
                     arrange(tx, owner, message, &BTreeSet::new(), &family)?;
                 }
                 for id in &family {
+                    crate::rules::forget_label(tx, owner, *id)?;
                     tx.execute("DELETE FROM mail_mailboxes WHERE id = ?1", [id.as_uuid()])?;
                 }
                 next_modseq(tx, owner)?;
@@ -891,6 +933,7 @@ impl Store {
             .await?;
         if let Some(owner) = owner {
             self.reworded.notify_one();
+            self.ruled.notify_one();
             self.hint(HINT, owner);
         }
         Ok(())
@@ -899,6 +942,8 @@ impl Store {
     /// Notes that a message couldn't be read. Returns whether it should be
     /// tried again.
     pub(crate) async fn not_read(&self, id: MessageId) -> Result<bool, Error> {
+        // One given up on still has its rules run, which match nothing.
+        self.ruled.notify_one();
         self.db
             .write(move |tx| {
                 tx.execute(
