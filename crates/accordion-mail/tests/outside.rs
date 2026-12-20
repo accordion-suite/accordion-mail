@@ -591,7 +591,15 @@ async fn mail_waits_for_a_server_that_isnt_ready() {
     assert_eq!(waiting[0]["address"], "lee@gmail.com");
     assert_eq!(waiting[0]["why"], "said");
     assert_eq!(waiting[0]["said"], "451 4.7.1 Try again later");
-    let all = ok(&server, &alex, "GET", "/domains", None).await;
+    // Kim's copy leaves the queue a moment after Gmail has it.
+    let mut all = Value::Null;
+    for _ in 0..200 {
+        all = ok(&server, &alex, "GET", "/domains", None).await;
+        if all["domains"][0]["waiting"] == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(all["domains"][0]["waiting"], 1);
 
     gmail.answer_to(|_| "250 OK");
