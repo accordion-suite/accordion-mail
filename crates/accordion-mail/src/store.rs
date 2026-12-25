@@ -27,7 +27,7 @@ use accordion_core::storage::{self, Blob, ContentHash, Storage};
 use accordion_module::Services;
 use accordion_types::{MailboxId, MessageId, ThreadId, UserId};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 
 use crate::maildir::{self, folder_name};
 use crate::message::{MAX_MESSAGE, READER, Read};
@@ -447,6 +447,9 @@ pub struct Store {
     /// Rung when new messages may be ready for their rules
     /// ([`crate::rules`]).
     pub(crate) ruled: Arc<Notify>,
+    /// Whose mail changed, for mail apps that wait to hear
+    /// ([`crate::apps`]).
+    pub(crate) changes: broadcast::Sender<UserId>,
 }
 
 impl Store {
@@ -480,6 +483,7 @@ impl Store {
             later: Arc::default(),
             snoozes: Arc::default(),
             ruled: Arc::default(),
+            changes: broadcast::channel(256).0,
         })
     }
 
@@ -489,6 +493,7 @@ impl Store {
         self.changed.notify_one();
         self.reworded.notify_one();
         self.hint(HINT, owner);
+        let _ = self.changes.send(owner);
     }
 
     pub(crate) fn hint(&self, kind: &'static str, owner: UserId) {

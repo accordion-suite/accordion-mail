@@ -170,19 +170,19 @@ const ENCRYPT: u8 = 11;
 const ASK: u8 = 12;
 const DELIVER: u8 = 13;
 
-fn json<T: Serialize>(value: &T) -> Vec<u8> {
+pub(crate) fn json<T: Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).expect("frames serialize")
 }
 
-fn parse<T: for<'a> Deserialize<'a>>(bytes: &[u8]) -> io::Result<T> {
+pub(crate) fn parse<T: for<'a> Deserialize<'a>>(bytes: &[u8]) -> io::Result<T> {
     serde_json::from_slice(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-fn bad(what: &str) -> io::Error {
+pub(crate) fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
 }
 
-fn frame(kind: u8, contents: &[u8]) -> Vec<u8> {
+pub(crate) fn frame(kind: u8, contents: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(contents.len() + 5);
     bytes.push(kind);
     bytes.extend_from_slice(

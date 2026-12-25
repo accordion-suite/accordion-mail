@@ -21,6 +21,11 @@ ignore = [
     # through core's co-editing service, and yrs 0.28.1 is the newest release
     # (November 2026). Drop this when yrs moves off it.
     "RUSTSEC-2026-0215",
+    # chrono is unmaintained, with no known vulnerability. Only imap-types,
+    # through imap-codec, uses it, for IMAP's dates, in the sandbox, and
+    # imap-codec 2.0.0-alpha.10 is the newest release (December 2026). Drop
+    # this when it moves off it.
+    "RUSTSEC-2026-0543",
     # rsa before 0.10 takes time that depends on the private key, which
     # someone who watches many signatures could use. Only mail-auth still
     # uses it, to check others' signatures, which needs no private key. Mail

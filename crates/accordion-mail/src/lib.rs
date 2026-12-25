@@ -10,6 +10,7 @@
 mod addresses;
 mod aliases;
 mod api;
+mod apps;
 mod bell;
 mod compose;
 mod conversations;
@@ -18,6 +19,9 @@ mod drafts;
 mod frames;
 pub mod gmail;
 mod imap;
+mod imap_frames;
+mod imap_in;
+mod imap_out;
 mod importer;
 mod incoming;
 mod later;
@@ -89,11 +93,13 @@ static MIGRATIONS: &[Migration] = &[
     aliases::MIGRATION,
     rules::MIGRATION,
     view::MIGRATION,
+    apps::MIGRATION,
 ];
 
 /// The commands [`answer`] knows.
 pub const COMMANDS: &[&str] = &[
     gmail::COMMAND,
+    imap_in::COMMAND,
     message::COMMAND,
     message::PART_COMMAND,
     reports::COMMAND,
@@ -105,12 +111,13 @@ pub const COMMANDS: &[&str] = &[
 
 /// Answers the commands the server's program runs in the sandbox for Mail:
 /// reading a message and its words, showing or quoting it, taking a file
-/// out of it, reading the reports in it, and reading Gmail's mail from
-/// Takeout. Returns the exit code, or `None` if `command` isn't one of
+/// out of it, reading the reports in it, reading Gmail's mail from
+/// Takeout, and speaking IMAP with mail apps. Returns the exit code, or `None` if `command` isn't one of
 /// Mail's.
 pub fn answer(command: &OsStr, args: impl Iterator<Item = OsString>) -> Option<i32> {
     match command.to_str()? {
         gmail::COMMAND => Some(gmail::main(args)),
+        imap_in::COMMAND => Some(imap_in::main()),
         message::COMMAND => Some(message::main()),
         message::PART_COMMAND => Some(message::part_main(args)),
         reports::COMMAND => Some(reports::main()),
@@ -183,6 +190,7 @@ impl Module for Mail {
                     )));
             let snoozes = snooze::Snoozes::new(store.clone());
             let rules = rules::Rules::new(store.clone(), &services, addresses.clone());
+            let apps = apps::Apps::new(store.clone(), &services, addresses.clone());
             let reader = reader::Reader::new(store, &services);
             let (
                 stopped,
@@ -195,7 +203,9 @@ impl Module for Mail {
                 waiting,
                 snoozing,
                 ruling,
+                serving,
             ) = (
+                stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
@@ -224,6 +234,7 @@ impl Module for Mail {
                         later.run(waiting),
                         snoozes.run(snoozing),
                         rules.run(ruling),
+                        apps.run(serving),
                         fetcher.run(stopping)
                     );
                     drop(importing);

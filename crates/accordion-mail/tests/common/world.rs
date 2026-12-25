@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use accordion_module::internet::{
-    Arrival, Connection, Dane, Encrypt, FetchError, Fetched, LookupError, MailServer, Published,
-    Receiving, RecordsError,
+    AppService, AppVisit, AppsListening, Arrival, Connection, Dane, Encrypt, FetchError, Fetched,
+    LookupError, MailServer, Published, Receiving, RecordsError,
 };
 use accordion_module::{BoxFuture, Internet};
 use base64ct::{Base64, Encoding};
@@ -33,6 +33,9 @@ pub struct World {
     /// Where connections to port 25 go, while Mail listens.
     arrivals: Mutex<Option<mpsc::Sender<Arrival>>>,
     receiving: watch::Sender<Receiving>,
+    /// Where mail apps' connections go, while Mail listens for them.
+    visits: Mutex<Option<mpsc::Sender<AppVisit>>>,
+    apps: watch::Sender<AppsListening>,
 }
 
 #[derive(Default)]
@@ -218,6 +221,30 @@ impl World {
         client
     }
 
+    /// Connects to this server's IMAP port from `address`, as a mail app
+    /// does, and returns the connection. It counts as encrypted, as on
+    /// port 993, unless `encrypted` is false.
+    pub async fn visit(&self, address: &str, encrypted: bool) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let visits = self.visits.lock().unwrap().clone();
+        let visit = AppVisit {
+            service: AppService::Imap,
+            stream: Box::new(stream),
+            from: SocketAddr::new(address.parse().unwrap(), 52000),
+            encrypted: encrypted.then(|| "TLSv1.3".to_owned()),
+        };
+        visits
+            .expect("Mail is listening for mail apps")
+            .send(visit)
+            .await
+            .unwrap();
+        client
+    }
+
     /// Every address connected to, in order.
     pub fn connections(&self) -> Vec<IpAddr> {
         self.change(|it| it.connections.clone())
@@ -333,6 +360,19 @@ impl Internet for World {
 
     fn receiving(&self) -> watch::Receiver<Receiving> {
         self.receiving.subscribe()
+    }
+
+    fn serve_apps(&self, visits: Option<mpsc::Sender<AppVisit>>) {
+        let imap = visits.as_ref().map(|_| 993);
+        *self.visits.lock().unwrap() = visits;
+        self.apps.send_replace(AppsListening {
+            imap,
+            problem: None,
+        });
+    }
+
+    fn apps(&self) -> watch::Receiver<AppsListening> {
+        self.apps.subscribe()
     }
 
     fn addresses(&self, host: &str) -> BoxFuture<Result<Vec<IpAddr>, LookupError>> {

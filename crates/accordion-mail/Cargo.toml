@@ -33,6 +33,9 @@ mail-auth = { version = "0.17.2", default-features = false, features = ["dns-hic
 mail-builder = { version = "2.0.1", default-features = false }
 # Every character set mail comes in, such as Japanese and Chinese ones.
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
+# Reads mail apps' IMAP commands, in the sandbox. Pinned, since 2.0 is
+# still an alpha.
+imap-codec = { version = "=2.0.0-alpha.10", features = ["ext_condstore_qresync", "ext_id", "ext_namespace", "starttls"] }
 # Reads those reports.
 quick-xml = "0.42.0"
 ring = "0.17.14"

@@ -297,7 +297,7 @@ impl Conditions {
 
 /// The words as an FTS5 query, each word whole: search matches the start
 /// of the last word while someone is still typing, which a rule isn't.
-fn exact(typed: &str) -> Option<String> {
+pub(crate) fn exact(typed: &str) -> Option<String> {
     let words = Words::parse(typed);
     if words.is_empty() {
         return None;
