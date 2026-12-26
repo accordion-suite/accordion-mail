@@ -200,18 +200,11 @@ impl World {
             .await
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
-        let encrypt: Encrypt = Arc::new(|stream: TcpStream| {
-            Box::pin(async move {
-                let secured = TlsAcceptor::from(certificate()).accept(stream).await?;
-                let secured: Box<dyn Connection> = Box::new(secured);
-                Ok((secured, "TLSv1.3".to_owned()))
-            })
-        });
         let arrivals = self.arrivals.lock().unwrap().clone();
         let arrival = Arrival {
             stream,
             from: SocketAddr::new(address.parse().unwrap(), 41000),
-            encrypt: Some(encrypt),
+            encrypt: Some(encrypt()),
         };
         arrivals
             .expect("Mail is listening")
@@ -236,6 +229,33 @@ impl World {
             stream: Box::new(stream),
             from: SocketAddr::new(address.parse().unwrap(), 52000),
             encrypted: encrypted.then(|| "TLSv1.3".to_owned()),
+            starttls: None,
+        };
+        visits
+            .expect("Mail is listening for mail apps")
+            .send(visit)
+            .await
+            .unwrap();
+        client
+    }
+
+    /// Connects to this server's port for sending from `address`, as a
+    /// mail app does, and returns the connection. With `starttls`, it's
+    /// port 587, where encryption starts when the app asks, with
+    /// [`certificate`]. Otherwise it counts as encrypted, as on port 465.
+    pub async fn submit(&self, address: &str, starttls: bool) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let visits = self.visits.lock().unwrap().clone();
+        let visit = AppVisit {
+            service: AppService::Submission,
+            stream: Box::new(stream),
+            from: SocketAddr::new(address.parse().unwrap(), 53000),
+            encrypted: (!starttls).then(|| "TLSv1.3".to_owned()),
+            starttls: starttls.then(encrypt),
         };
         visits
             .expect("Mail is listening for mail apps")
@@ -363,10 +383,12 @@ impl Internet for World {
     }
 
     fn serve_apps(&self, visits: Option<mpsc::Sender<AppVisit>>) {
-        let imap = visits.as_ref().map(|_| 993);
+        let on = visits.is_some();
         *self.visits.lock().unwrap() = visits;
         self.apps.send_replace(AppsListening {
-            imap,
+            imap: on.then_some(993),
+            smtps: on.then_some(465),
+            submission: on.then_some(587),
             problem: None,
         });
     }
@@ -702,6 +724,17 @@ impl Post {
         let (chain, key) = self.chain();
         server_config(chain, key)
     }
+}
+
+/// Encryption with [`certificate`], as the server's own.
+fn encrypt() -> Encrypt {
+    Arc::new(|stream: Box<dyn Connection>| {
+        Box::pin(async move {
+            let secured = TlsAcceptor::from(certificate()).accept(stream).await?;
+            let secured: Box<dyn Connection> = Box::new(secured);
+            Ok((secured, "TLSv1.3".to_owned()))
+        })
+    })
 }
 
 /// A certificate nobody vouches for, as many mail servers have.

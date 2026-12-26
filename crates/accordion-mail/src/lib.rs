@@ -44,6 +44,7 @@ mod snooze;
 mod spam;
 mod store;
 mod sts;
+mod submission;
 mod tabs;
 mod threads;
 mod tls;
@@ -171,6 +172,7 @@ impl Module for Mail {
             let state =
                 api::MailState::new(&services, store.clone(), addresses.clone(), ears.clone());
             let later = later::Later::new(state.clone());
+            let apps = apps::Apps::new(state.clone(), &services);
             let api = api::routes(state);
             if !domains::all(&services.db).await?.is_empty() {
                 // Other servers find this one by it, and send mail to it.
@@ -191,7 +193,6 @@ impl Module for Mail {
                     )));
             let snoozes = snooze::Snoozes::new(store.clone());
             let rules = rules::Rules::new(store.clone(), &services, addresses.clone());
-            let apps = apps::Apps::new(store.clone(), &services, addresses.clone());
             let reader = reader::Reader::new(store, &services);
             let (
                 stopped,

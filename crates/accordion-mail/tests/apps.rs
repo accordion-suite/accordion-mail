@@ -824,8 +824,9 @@ fn base64(text: &str) -> String {
 }
 
 /// For trying a real mail app: serves Sam's mail, with a few messages, at
-/// 127.0.0.1:9993 without encryption, which only this computer may sign
-/// in over, for ten minutes. Prints the password.
+/// 127.0.0.1:9993, and takes mail to send at 127.0.0.1:9465, both without
+/// encryption, which only this computer may sign in over, for ten minutes.
+/// Prints the password.
 ///
 /// `cargo test --test apps -- --ignored --nocapture serve_for_a_real_mail_app`
 #[tokio::test]
@@ -857,10 +858,16 @@ Message-ID: <2@home.example.com>\r\nContent-Type: multipart/mixed; boundary=\"b\
     let listener = tokio::net::TcpListener::bind("127.0.0.1:9993")
         .await
         .unwrap();
+    let sending = tokio::net::TcpListener::bind("127.0.0.1:9465")
+        .await
+        .unwrap();
     let serving = async {
         loop {
-            let (mut app, _) = listener.accept().await.unwrap();
-            let mut inside = world.visit("127.0.0.1", false).await;
+            let (mut app, inside) = tokio::select! {
+                Ok((app, _)) = listener.accept() => (app, world.visit("127.0.0.1", false).await),
+                Ok((app, _)) = sending.accept() => (app, world.submit("127.0.0.1", false).await),
+            };
+            let mut inside = inside;
             tokio::spawn(async move {
                 let _ = tokio::io::copy_bidirectional(&mut app, &mut inside).await;
             });

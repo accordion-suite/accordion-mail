@@ -15,7 +15,7 @@ mod relay;
 mod reports;
 mod rules;
 mod tabs;
-mod writing;
+pub(crate) mod writing;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;

@@ -188,7 +188,8 @@ pub struct NewFile {
 
 /// A message that's ready to send.
 pub(crate) struct Outgoing {
-    pub draft: MessageId,
+    /// The draft it was made from, or `None` for a message a mail app sent.
+    pub draft: Option<MessageId>,
     /// The draft's version that it was made from.
     pub version: i64,
     /// Its ID in the sender's mail.
@@ -662,20 +663,28 @@ impl Store {
                     if blob.size > crate::message::MAX_MESSAGE {
                         return Err(Error::TooLarge);
                     }
-                    check(tx, owner, draft, Some(version))?;
-                    crate::later::check_due(tx, draft, due)?;
-                    let source: String = tx.query_row(
-                        "SELECT source FROM mail_drafts WHERE message_id = ?1",
-                        [draft.as_uuid()],
-                        |row| row.get(0),
-                    )?;
-                    let source: Draft = serde_json::from_str(&source).unwrap_or_default();
+                    // A mail app's message has no draft. It finds its
+                    // conversation by what it answers, as mail coming in
+                    // does.
+                    let source = match draft {
+                        Some(draft) => {
+                            check(tx, owner, draft, Some(version))?;
+                            crate::later::check_due(tx, draft, due)?;
+                            let source: String = tx.query_row(
+                                "SELECT source FROM mail_drafts WHERE message_id = ?1",
+                                [draft.as_uuid()],
+                                |row| row.get(0),
+                            )?;
+                            serde_json::from_str(&source).unwrap_or_default()
+                        }
+                        None => Draft::default(),
+                    };
                     // A new message takes its draft's conversation, which
                     // waiting showed. An answer finds its own by what it
                     // answers and its subject.
-                    let thread = match source.answers {
-                        Some(_) => None,
-                        None => thread_of(tx, owner, draft)?,
+                    let thread = match (draft, &source.answers) {
+                        (Some(draft), None) => thread_of(tx, owner, draft)?,
+                        _ => None,
                     };
                     let insertion = Insert {
                         id,
@@ -767,8 +776,10 @@ impl Store {
                             (owner.as_uuid(), person.address.to_lowercase(), &person.name),
                         )?;
                     }
-                    touch(tx, owner, draft, modseq)?;
-                    erase(tx, draft)?;
+                    if let Some(draft) = draft {
+                        touch(tx, owner, draft, modseq)?;
+                        erase(tx, draft)?;
+                    }
                     Ok(thread_of(tx, owner, id)?.expect("it was just kept"))
                 },
             )

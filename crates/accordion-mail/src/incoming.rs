@@ -28,7 +28,7 @@ use accordion_types::{MessageId, ThreadId, UserId};
 use mail_builder::headers::date::Date;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
@@ -211,7 +211,7 @@ struct Session {
 
 /// The other server's side, before and after encryption.
 enum Line {
-    Plain(TcpStream),
+    Plain(Box<dyn Connection>),
     Encrypted(Box<dyn Connection>),
     /// While encryption starts.
     Changing,
@@ -220,16 +220,14 @@ enum Line {
 impl Line {
     async fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Self::Plain(stream) => stream.read(buffer).await,
-            Self::Encrypted(stream) => stream.read(buffer).await,
+            Self::Plain(stream) | Self::Encrypted(stream) => stream.read(buffer).await,
             Self::Changing => std::future::pending().await,
         }
     }
 
     async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         match self {
-            Self::Plain(stream) => stream.write_all(bytes).await,
-            Self::Encrypted(stream) => {
+            Self::Plain(stream) | Self::Encrypted(stream) => {
                 stream.write_all(bytes).await?;
                 stream.flush().await
             }
@@ -262,152 +260,21 @@ impl Session {
             host: host.clone(),
             encrypt: arrival.encrypt.is_some(),
             size: MAX_MESSAGE,
+            submission: false,
+            encrypted: None,
+            plain_sign_in: false,
         };
         let visitor = Visitor {
             client,
             names,
             host,
         };
-        let Ok((ours, theirs)) = UnixStream::pair() else {
-            return;
+        let desk = Arriving {
+            session: self,
+            visitor: &visitor,
         };
-        let theirs = match theirs.into_std().and_then(|theirs| {
-            theirs.set_nonblocking(false)?;
-            Ok(OwnedFd::from(theirs))
-        }) {
-            Ok(theirs) => theirs,
-            Err(err) => {
-                tracing::warn!(%err, "couldn't start taking mail");
-                return;
-            }
-        };
-        let receiver = self
-            .thumbnails
-            .run_connected(&[smtp_in::COMMAND], theirs, SESSION_TIME);
-        let talk = tokio::time::timeout(
-            SESSION_TIME,
-            self.talk(ours, arrival.stream, arrival.encrypt, hello, &visitor),
-        );
-        let (ran, _) = tokio::join!(receiver, talk);
-        if let Err(err) = ran {
-            tracing::debug!(%err, %client, "the mail receiver stopped");
-        }
-    }
-
-    /// Passes everything between the other server and the receiver, until
-    /// either hangs up.
-    async fn talk(
-        &self,
-        ours: UnixStream,
-        stream: TcpStream,
-        encrypt: Option<Encrypt>,
-        hello: Hello,
-        visitor: &Visitor,
-    ) {
-        let (mut from_receiver, mut to_receiver) = ours.into_split();
-        // Frames are read on their own, so reading one is never cut short.
-        let (frames, mut incoming) = mpsc::channel(4);
-        let reading = tokio::spawn(async move {
-            loop {
-                let mut first = [0; 5];
-                if from_receiver.read_exact(&mut first).await.is_err() {
-                    return;
-                }
-                let Ok((kind, length)) = head(first) else {
-                    return;
-                };
-                let mut contents = vec![0; length];
-                if from_receiver.read_exact(&mut contents).await.is_err() {
-                    return;
-                }
-                let Ok(frame) = FromReceiver::decode(kind, contents) else {
-                    return;
-                };
-                if frames.send(frame).await.is_err() {
-                    return;
-                }
-            }
-        });
-        let _stop_reading = AbortOnDrop(reading);
-        if to_receiver
-            .write_all(&ToReceiver::Hello(hello).encode())
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let mut line = Line::Plain(stream);
-        let mut buffer = vec![0; 64 * 1024];
-        let mut lookups = 0;
-        let mut open = true;
-        loop {
-            let frame = tokio::select! {
-                frame = incoming.recv() => frame,
-                read = tokio::time::timeout(QUIET, line.read(&mut buffer)), if open => {
-                    let frame = match read {
-                        Ok(Ok(0)) | Ok(Err(_)) => {
-                            open = false;
-                            ToReceiver::Closed
-                        }
-                        Ok(Ok(count)) => ToReceiver::Data(buffer[..count].to_vec()),
-                        Err(_) => {
-                            let _ = line.write(b"421 4.4.2 Too quiet, so hanging up\r\n").await;
-                            return;
-                        }
-                    };
-                    if to_receiver.write_all(&frame.encode()).await.is_err() {
-                        return;
-                    }
-                    continue;
-                }
-            };
-            let Some(frame) = frame else { return };
-            let reply = match frame {
-                FromReceiver::Send(bytes) => {
-                    if line.write(&bytes).await.is_err() {
-                        open = false;
-                    }
-                    continue;
-                }
-                FromReceiver::Encrypt(reply) => {
-                    // Nothing is read between the reply and the handshake,
-                    // which would take the other server's first TLS message.
-                    let ready = line.write(&reply).await.is_ok();
-                    let version = match (std::mem::replace(&mut line, Line::Changing), &encrypt) {
-                        (Line::Plain(stream), Some(encrypt)) if ready => {
-                            match tokio::time::timeout(HANDSHAKE, encrypt(stream)).await {
-                                Ok(Ok((secured, version))) => {
-                                    line = Line::Encrypted(secured);
-                                    Some(version)
-                                }
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    };
-                    let failed = version.is_none();
-                    let frame = ToReceiver::Encrypted(version);
-                    if to_receiver.write_all(&frame.encode()).await.is_err() || failed {
-                        return;
-                    }
-                    continue;
-                }
-                FromReceiver::Ask(ask) => {
-                    lookups += 1;
-                    match lookups > MAX_LOOKUPS {
-                        true => Answer::Failed,
-                        false => self.answer(ask).await,
-                    }
-                }
-                FromReceiver::Deliver(envelope, message) => {
-                    self.deliver(envelope, message, visitor).await
-                }
-            };
-            let frame = ToReceiver::Answer(reply);
-            if to_receiver.write_all(&frame.encode()).await.is_err() {
-                return;
-            }
-        }
+        let stream: Box<dyn Connection> = Box::new(arrival.stream);
+        run_receiver(&self.thumbnails, stream, arrival.encrypt, hello, &desk).await;
     }
 
     async fn answer(&self, ask: Ask) -> Answer {
@@ -425,6 +292,7 @@ impl Session {
             }
             Ask::V4 { name } => self.addresses_of(&name, IpAddr::is_ipv4).await,
             Ask::V6 { name } => self.addresses_of(&name, IpAddr::is_ipv6).await,
+            Ask::SignIn { .. } => Answer::reply(502, "5.5.1 Not here"),
         }
     }
 
@@ -935,6 +803,174 @@ fn found(answer: Result<Vec<String>, LookupError>) -> Answer {
         Err(LookupError::NoName) => Answer::NoName,
         Err(LookupError::NoRecord) => Answer::NoRecord,
         Err(LookupError::Failed(_)) => Answer::Failed,
+    }
+}
+
+/// Who answers the receiver's questions and takes its messages: the server,
+/// for mail from other servers, or for mail apps sending
+/// ([`crate::submission`]).
+pub(crate) trait Desk: Sync {
+    fn answer(&self, ask: Ask) -> impl Future<Output = Answer> + Send;
+    fn deliver(&self, envelope: Envelope, message: Vec<u8>) -> impl Future<Output = Answer> + Send;
+}
+
+/// Mail from another server.
+struct Arriving<'a> {
+    session: &'a Session,
+    visitor: &'a Visitor,
+}
+
+impl Desk for Arriving<'_> {
+    async fn answer(&self, ask: Ask) -> Answer {
+        self.session.answer(ask).await
+    }
+
+    async fn deliver(&self, envelope: Envelope, message: Vec<u8>) -> Answer {
+        self.session.deliver(envelope, message, self.visitor).await
+    }
+}
+
+/// Runs the receiver in the sandbox for one connection, and passes
+/// everything between them until either hangs up.
+pub(crate) async fn run_receiver(
+    thumbnails: &Thumbnails,
+    stream: Box<dyn Connection>,
+    encrypt: Option<Encrypt>,
+    hello: Hello,
+    desk: &impl Desk,
+) {
+    let Ok((ours, theirs)) = UnixStream::pair() else {
+        return;
+    };
+    let theirs = match theirs.into_std().and_then(|theirs| {
+        theirs.set_nonblocking(false)?;
+        Ok(OwnedFd::from(theirs))
+    }) {
+        Ok(theirs) => theirs,
+        Err(err) => {
+            tracing::warn!(%err, "couldn't start the mail receiver");
+            return;
+        }
+    };
+    let client = hello.client;
+    let receiver = thumbnails.run_connected(&[smtp_in::COMMAND], theirs, SESSION_TIME);
+    let talking = tokio::time::timeout(SESSION_TIME, talk(ours, stream, encrypt, hello, desk));
+    let (ran, _) = tokio::join!(receiver, talking);
+    if let Err(err) = ran {
+        tracing::debug!(%err, %client, "the mail receiver stopped");
+    }
+}
+
+/// Passes everything between the other side and the receiver, until either
+/// hangs up.
+async fn talk(
+    ours: UnixStream,
+    stream: Box<dyn Connection>,
+    encrypt: Option<Encrypt>,
+    hello: Hello,
+    desk: &impl Desk,
+) {
+    let (mut from_receiver, mut to_receiver) = ours.into_split();
+    // Frames are read on their own, so reading one is never cut short.
+    let (frames, mut incoming) = mpsc::channel(4);
+    let reading = tokio::spawn(async move {
+        loop {
+            let mut first = [0; 5];
+            if from_receiver.read_exact(&mut first).await.is_err() {
+                return;
+            }
+            let Ok((kind, length)) = head(first) else {
+                return;
+            };
+            let mut contents = vec![0; length];
+            if from_receiver.read_exact(&mut contents).await.is_err() {
+                return;
+            }
+            let Ok(frame) = FromReceiver::decode(kind, contents) else {
+                return;
+            };
+            if frames.send(frame).await.is_err() {
+                return;
+            }
+        }
+    });
+    let _stop_reading = AbortOnDrop(reading);
+    if to_receiver
+        .write_all(&ToReceiver::Hello(hello).encode())
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut line = Line::Plain(stream);
+    let mut buffer = vec![0; 64 * 1024];
+    let mut lookups = 0;
+    let mut open = true;
+    loop {
+        let frame = tokio::select! {
+            frame = incoming.recv() => frame,
+            read = tokio::time::timeout(QUIET, line.read(&mut buffer)), if open => {
+                let frame = match read {
+                    Ok(Ok(0)) | Ok(Err(_)) => {
+                        open = false;
+                        ToReceiver::Closed
+                    }
+                    Ok(Ok(count)) => ToReceiver::Data(buffer[..count].to_vec()),
+                    Err(_) => {
+                        let _ = line.write(b"421 4.4.2 Too quiet, so hanging up\r\n").await;
+                        return;
+                    }
+                };
+                if to_receiver.write_all(&frame.encode()).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        let Some(frame) = frame else { return };
+        let reply = match frame {
+            FromReceiver::Send(bytes) => {
+                if line.write(&bytes).await.is_err() {
+                    open = false;
+                }
+                continue;
+            }
+            FromReceiver::Encrypt(reply) => {
+                // Nothing is read between the reply and the handshake,
+                // which would take the other side's first TLS message.
+                let ready = line.write(&reply).await.is_ok();
+                let version = match (std::mem::replace(&mut line, Line::Changing), &encrypt) {
+                    (Line::Plain(stream), Some(encrypt)) if ready => {
+                        match tokio::time::timeout(HANDSHAKE, encrypt(stream)).await {
+                            Ok(Ok((secured, version))) => {
+                                line = Line::Encrypted(secured);
+                                Some(version)
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let failed = version.is_none();
+                let frame = ToReceiver::Encrypted(version);
+                if to_receiver.write_all(&frame.encode()).await.is_err() || failed {
+                    return;
+                }
+                continue;
+            }
+            FromReceiver::Ask(ask) => {
+                lookups += 1;
+                match lookups > MAX_LOOKUPS {
+                    true => Answer::Failed,
+                    false => desk.answer(ask).await,
+                }
+            }
+            FromReceiver::Deliver(envelope, message) => desk.deliver(envelope, message).await,
+        };
+        let frame = ToReceiver::Answer(reply);
+        if to_receiver.write_all(&frame.encode()).await.is_err() {
+            return;
+        }
     }
 }
 

@@ -3,7 +3,9 @@
 //! sandbox ([`crate::imap_in`]).
 //!
 //! The server listens on port 993 on the home network, encrypts each
-//! connection with its own certificate, and hands it here. This passes
+//! connection with its own certificate, and hands it here. Connections for
+//! sending, on ports 465 and 587, come here too, and go on to
+//! [`crate::submission`]. This passes
 //! bytes between the mail app and `mail-imap`, and answers its questions
 //! ([`crate::imap_frames`]): it checks mail app passwords, decides what the
 //! person may see, and makes every change.
@@ -20,10 +22,10 @@ use std::time::{Duration, Instant};
 
 use accordion_core::db::Migration;
 use accordion_core::db::rusqlite::{self, Connection, OptionalExtension};
-use accordion_core::identity::{AppPasswordUse, Identity};
+use accordion_core::identity::{AppPasswordUse, Identity, User};
 use accordion_core::storage;
 use accordion_core::thumbnails::Thumbnails;
-use accordion_module::internet::{AppVisit, Connection as AppConnection};
+use accordion_module::internet::{AppService, AppVisit, Connection as AppConnection};
 use accordion_module::{Internet, Services, Stopping};
 use accordion_types::{MailboxId, MessageId, ThreadId, UserId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,6 +35,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::addresses::{Addresses, Destination};
+use crate::api::MailState;
 use crate::frames::head;
 use crate::imap_frames::{
     ALL_FLAGS, ANSWERED, Ask, Changes, DELETED, DRAFT, Entry, FLAGGED, FORWARDED, Field, Folder,
@@ -117,24 +120,27 @@ pub(crate) struct Apps {
 }
 
 /// What every connection needs.
-struct Shared {
+pub(crate) struct Shared {
     store: Store,
     addresses: Addresses,
     identity: Identity,
     thumbnails: Thumbnails,
+    /// For sending, as the web does.
+    pub(crate) state: MailState,
     /// Wrong passwords by address: how many, since when.
     wrong: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
 
 impl Apps {
-    pub(crate) fn new(store: Store, services: &Services, addresses: Addresses) -> Self {
+    pub(crate) fn new(state: MailState, services: &Services) -> Self {
         let (sender, visits) = mpsc::channel(MAX_SESSIONS);
         Self {
             shared: Arc::new(Shared {
-                store,
-                addresses,
+                store: state.store.clone(),
+                addresses: state.addresses.clone(),
                 identity: services.identity.clone(),
                 thumbnails: services.thumbnails.clone(),
+                state,
                 wrong: Mutex::default(),
             }),
             internet: services.internet.clone(),
@@ -167,12 +173,24 @@ impl Apps {
             let permit = sessions.clone().try_acquire_owned().ok();
             let (shared, busy) = (self.shared.clone(), busy.clone());
             running.spawn(async move {
-                match permit {
-                    Some(_permit) if from_one <= MAX_FROM_ONE => shared.serve(visit).await,
-                    _ => {
+                let service = visit.service;
+                match (permit, service) {
+                    (Some(_permit), AppService::Imap) if from_one <= MAX_FROM_ONE => {
+                        shared.serve(visit).await;
+                    }
+                    (Some(_permit), AppService::Submission) if from_one <= MAX_FROM_ONE => {
+                        shared.submit(visit).await;
+                    }
+                    (_, AppService::Imap) => {
                         let mut stream = visit.stream;
                         let _ = stream
                             .write_all(b"* BYE Too busy, try again later\r\n")
+                            .await;
+                    }
+                    (_, AppService::Submission) => {
+                        let mut stream = visit.stream;
+                        let _ = stream
+                            .write_all(b"421 4.7.0 Too busy, try again later\r\n")
                             .await;
                     }
                 }
@@ -191,10 +209,11 @@ impl Apps {
 }
 
 /// Who signed in on a connection.
-struct Signed {
+pub(crate) struct Signed {
     owner: UserId,
     username: String,
     password: String,
+    pub(crate) user: User,
 }
 
 impl Shared {
@@ -202,10 +221,7 @@ impl Shared {
         let ip = visit.from.ip();
         let hello = Hello {
             sign_in: visit.encrypted.is_some() || ip.is_loopback(),
-            host: self
-                .addresses
-                .server_name()
-                .unwrap_or_else(|| self.addresses.host()),
+            host: self.greeting_host(),
         };
         let Ok((ours, theirs)) = UnixStream::pair() else {
             return;
@@ -389,9 +405,21 @@ impl Shared {
         }
     }
 
+    /// The name the server greets apps with.
+    pub(crate) fn greeting_host(&self) -> String {
+        self.addresses
+            .server_name()
+            .unwrap_or_else(|| self.addresses.host())
+    }
+
     /// Checks a mail app password, slowing down an address that keeps
-    /// getting it wrong.
-    async fn sign_in(&self, username: &str, password: &str, ip: IpAddr) -> Option<Signed> {
+    /// getting it wrong. IMAP and sending count wrong ones together.
+    pub(crate) async fn sign_in(
+        &self,
+        username: &str,
+        password: &str,
+        ip: IpAddr,
+    ) -> Option<Signed> {
         let blocked = {
             let mut wrong = self.wrong.lock().unwrap_or_else(PoisonError::into_inner);
             wrong.retain(|_, (_, since)| since.elapsed() < WRONG_FOR);
@@ -443,8 +471,9 @@ impl Shared {
             .ok()?;
         Some(Signed {
             owner,
-            username: using.user.username,
+            username: using.user.username.clone(),
             password: password.to_owned(),
+            user: using.user,
         })
     }
 

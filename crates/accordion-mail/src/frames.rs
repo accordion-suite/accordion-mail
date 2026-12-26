@@ -61,6 +61,18 @@ pub(crate) struct Hello {
     pub encrypt: bool,
     /// The largest message taken, in bytes.
     pub size: u64,
+    /// A mail app sending, which signs in first, rather than another
+    /// server delivering ([`crate::submission`]). Its messages aren't
+    /// checked for where they come from.
+    #[serde(default)]
+    pub submission: bool,
+    /// The TLS version, when encrypted from the start, as on port 465.
+    #[serde(default)]
+    pub encrypted: Option<String>,
+    /// Whether a mail app can sign in without encryption: only from this
+    /// computer, on a developer's own port.
+    #[serde(default)]
+    pub plain_sign_in: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +88,8 @@ pub(crate) enum Ask {
     V4 { name: String },
     /// IPv6 addresses.
     V6 { name: String },
+    /// Whether a mail app's username and mail app password are right.
+    SignIn { username: String, password: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,6 +312,9 @@ mod tests {
             host: "mail.home.example.com".into(),
             encrypt: true,
             size: 1000,
+            submission: true,
+            encrypted: Some("TLSv1.3".into()),
+            plain_sign_in: false,
         });
         let answer = ToReceiver::Answer(Answer::Found {
             records: vec!["v=spf1 -all".into()],

@@ -11,6 +11,11 @@
 //! A message ends only at a line holding a dot after a CRLF, so a lone LF
 //! can't end one message and start another the other server never meant to
 //! send (SMTP smuggling).
+//!
+//! It also takes mail apps' messages to send, on ports 465 and 587
+//! ([`crate::submission`]). Then the app signs in first with a mail app
+//! password, the server says where each address is, and nothing is checked
+//! for where it comes from, since the server sends it.
 
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
@@ -20,6 +25,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
+use base64ct::{Base64, Encoding};
 use mail_auth::dkim::DomainKey;
 use mail_auth::dmarc::verify::DmarcParameters;
 use mail_auth::dmarc::{DmarcRecord, Policy};
@@ -241,6 +247,8 @@ struct Session {
     helo: Option<String>,
     /// The TLS version, once encrypted.
     encrypted: Option<String>,
+    /// Whether a mail app has signed in.
+    signed: bool,
     mail: Option<Mail>,
     commands: u32,
     mistakes: u32,
@@ -271,9 +279,10 @@ impl Session {
         };
         Ok(Self {
             channel: RefCell::new(channel),
+            encrypted: hello.encrypted.clone(),
             hello,
             helo: None,
-            encrypted: None,
+            signed: false,
             mail: None,
             commands: 0,
             mistakes: 0,
@@ -345,6 +354,7 @@ impl Session {
         match verb.to_ascii_uppercase().as_str() {
             "EHLO" | "HELO" => self.greet(verb, rest),
             "STARTTLS" => self.start_tls(rest),
+            "AUTH" if self.hello.submission => self.auth(rest),
             "MAIL" => self.mail_from(rest),
             "RCPT" => self.rcpt_to(rest),
             "DATA" => self.data(rest, runtime),
@@ -404,6 +414,9 @@ impl Session {
         if self.hello.encrypt && self.encrypted.is_none() {
             lines.push("STARTTLS".to_owned());
         }
+        if self.hello.submission && self.can_sign_in() && !self.signed {
+            lines.push("AUTH PLAIN LOGIN".to_owned());
+        }
         let last = lines.len() - 1;
         let text: String = lines
             .iter()
@@ -440,6 +453,7 @@ impl Session {
                 // connected.
                 self.encrypted = Some(version);
                 self.helo = None;
+                self.signed = false;
                 self.mail = None;
                 Ok(Next::Go)
             }
@@ -455,6 +469,9 @@ impl Session {
         }
         if self.mail.is_some() {
             return self.wrong(503, "5.5.1 A message is already started");
+        }
+        if self.hello.submission && !self.signed {
+            return self.wrong(530, "5.7.0 Sign in first");
         }
         let Some((path, params)) = path_after(rest, "FROM:") else {
             return self.wrong(501, "5.5.4 Use MAIL FROM:<address>");
@@ -548,28 +565,41 @@ impl Session {
             return Ok(Next::Go);
         }
         let helo = self.helo.clone().unwrap_or_default();
-        let checks = {
-            let lookups = Lookups {
-                channel: &self.channel,
-                asked: Cell::new(0),
-                names: &self.hello.names,
-            };
-            runtime.block_on(check(
-                &lookups,
-                &message,
-                self.hello.client,
-                &helo,
-                &self.hello.host,
-                &mail.from,
-            ))
-        };
-        let envelope = Envelope {
-            helo,
-            mail_from: mail.from,
-            recipients: mail.recipients,
-            encrypted: self.encrypted.clone(),
-            checks,
-            words: crate::spam::words(&message),
+        // A mail app's message is the person's own, which the server sends.
+        let envelope = match self.hello.submission {
+            true => Envelope {
+                helo,
+                mail_from: mail.from,
+                recipients: mail.recipients,
+                encrypted: self.encrypted.clone(),
+                checks: Checks::default(),
+                words: Vec::new(),
+            },
+            false => {
+                let checks = {
+                    let lookups = Lookups {
+                        channel: &self.channel,
+                        asked: Cell::new(0),
+                        names: &self.hello.names,
+                    };
+                    runtime.block_on(check(
+                        &lookups,
+                        &message,
+                        self.hello.client,
+                        &helo,
+                        &self.hello.host,
+                        &mail.from,
+                    ))
+                };
+                Envelope {
+                    helo,
+                    mail_from: mail.from,
+                    recipients: mail.recipients,
+                    encrypted: self.encrypted.clone(),
+                    checks,
+                    words: crate::spam::words(&message),
+                }
+            }
         };
         let mut channel = self.channel();
         FromReceiver::Deliver(envelope, message).write(&mut channel.stream)?;
@@ -590,6 +620,118 @@ impl Session {
         channel.reply(code, &text)?;
         Ok(Next::Go)
     }
+}
+
+impl Session {
+    /// Whether a mail app can sign in now: once encrypted, or from this
+    /// computer on a developer's own port.
+    fn can_sign_in(&self) -> bool {
+        self.encrypted.is_some() || self.hello.plain_sign_in
+    }
+
+    /// Signs a mail app in, with PLAIN or LOGIN (RFC 4954). The server
+    /// checks the password, and slows down an address that keeps getting
+    /// it wrong.
+    fn auth(&mut self, rest: &str) -> io::Result<Next> {
+        if self.helo.is_none() {
+            return self.wrong(503, "5.5.1 Say EHLO first");
+        }
+        if self.signed {
+            return self.wrong(503, "5.5.1 You're signed in already");
+        }
+        if self.mail.is_some() {
+            return self.wrong(503, "5.5.1 A message is already started");
+        }
+        if !self.can_sign_in() {
+            return self.wrong(538, "5.7.11 Start encryption first, with STARTTLS");
+        }
+        let (mechanism, initial) = rest.split_once(' ').unwrap_or((rest, ""));
+        let initial = initial.trim();
+        let signing_in = match mechanism.to_ascii_uppercase().as_str() {
+            "PLAIN" => {
+                let response = match initial {
+                    "" => self.challenge("")?,
+                    // An empty first response.
+                    "=" => Some(Vec::new()),
+                    given => Some(decoded(given)),
+                };
+                response.map(|response| plain(&response))
+            }
+            "LOGIN" => {
+                let username = match initial {
+                    "" => self.challenge("Username:")?,
+                    given => Some(decoded(given)),
+                };
+                match username {
+                    Some(username) => self
+                        .challenge("Password:")?
+                        .map(|password| Some((text(username)?, text(password)?))),
+                    None => None,
+                }
+            }
+            _ => return self.wrong(504, "5.5.4 Use PLAIN or LOGIN"),
+        };
+        let Some(signing_in) = signing_in else {
+            // Canceled, or the app hung up.
+            let closed = self.channel().closed;
+            return match closed {
+                true => Ok(Next::Stop),
+                false => self.wrong(501, "5.0.0 Signing in was canceled"),
+            };
+        };
+        let Some((username, password)) = signing_in else {
+            return self.wrong(501, "5.5.2 That isn't how signing in is written");
+        };
+        let answer = self.channel().ask(Ask::SignIn { username, password })?;
+        match answer {
+            Answer::Reply { code: 235, text } => {
+                self.signed = true;
+                self.reply(235, &text)?;
+                Ok(Next::Go)
+            }
+            Answer::Reply { code, text } => self.wrong(code, &text),
+            _ => self.wrong(454, "4.7.0 Try again later"),
+        }
+    }
+
+    /// Asks the app for the next part of signing in, as `prompt` says.
+    /// `None` if it cancels or hangs up. Not base64 comes back as nothing
+    /// that works, so it fails as a wrong password would.
+    fn challenge(&mut self, prompt: &str) -> io::Result<Option<Vec<u8>>> {
+        let line = format!("334 {}\r\n", Base64::encode_string(prompt.as_bytes()));
+        self.channel().send(&line)?;
+        let Some(Some(answer)) = self.channel().command()? else {
+            return Ok(None);
+        };
+        Ok(match answer.as_slice() {
+            b"*" => None,
+            answer => Some(decoded(&String::from_utf8_lossy(answer))),
+        })
+    }
+}
+
+/// Base64, or nothing if it isn't.
+fn decoded(text: &str) -> Vec<u8> {
+    Base64::decode_vec(text.trim()).unwrap_or_default()
+}
+
+fn text(bytes: Vec<u8>) -> Option<String> {
+    String::from_utf8(bytes).ok()
+}
+
+/// The username and password in a PLAIN response: who to act for, who's
+/// signing in, and their password, each after a zero byte. Acting for
+/// someone else isn't allowed.
+fn plain(response: &[u8]) -> Option<(String, String)> {
+    let mut parts = response.split(|&b| b == 0);
+    let (acting_for, username, password) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || username.is_empty() {
+        return None;
+    }
+    if !acting_for.is_empty() && acting_for != username {
+        return None;
+    }
+    Some((text(username.to_vec())?, text(password.to_vec())?))
 }
 
 /// A name a server gives itself: a domain, or an address in brackets.

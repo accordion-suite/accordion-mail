@@ -703,12 +703,16 @@ impl MailState {
             })?),
             None => None,
         };
+        if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+            return Err(bad_request("Add someone to send this to."));
+        }
         let going = destinations(
             &directory,
             owner,
             [&mut to, &mut cc, &mut bcc],
             account.is_some(),
-        )?;
+        )
+        .map_err(|message| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message))?;
         let mut files = Vec::new();
         for file in saved.files {
             let content_id = file.content_id(id);
@@ -806,7 +810,7 @@ impl MailState {
         };
         let to_self = going.here.iter().any(|(one, _)| *one == owner);
         Ok(Outgoing {
-            draft: id,
+            draft: Some(id),
             version,
             id: sent,
             contents,
@@ -912,22 +916,22 @@ async fn set_signature(
 
 /// Who a message goes to, each once, however often they're named.
 #[derive(Default)]
-struct Going {
+pub(crate) struct Going {
     /// People on this server.
-    here: Vec<(accordion_types::UserId, Person)>,
+    pub here: Vec<(accordion_types::UserId, Person)>,
     /// People on others, each with their domain as DNS has it.
-    outside: Vec<(Person, String)>,
+    pub outside: Vec<(Person, String)>,
 }
 
 /// Works out where a message goes. Gives people on this server their names
-/// where the message has none.
-fn destinations(
+/// where the message has none. Says why it can't go, if it can't.
+pub(crate) fn destinations(
     directory: &Directory,
     sender: accordion_types::UserId,
     lists: [&mut Vec<Person>; 3],
     through_account: bool,
-) -> Result<Going, ApiError> {
-    let refuse = |message: String| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message);
+) -> Result<Going, String> {
+    let refuse = |message: String| message;
     let mut going = Going::default();
     let mut outside = BTreeSet::new();
     // A group of only the sender still takes the message.
@@ -995,7 +999,7 @@ fn destinations(
         }
     }
     if going.here.is_empty() && going.outside.is_empty() && !grouped {
-        return Err(bad_request("Add someone to send this to."));
+        return Err("Add someone to send this to.".to_owned());
     }
     Ok(going)
 }
@@ -1003,7 +1007,7 @@ fn destinations(
 impl MailState {
     /// Reads a message that's about to be sent. If that fails, it's read
     /// later like any other.
-    async fn read_now(&self, contents: &[u8]) -> Option<Read> {
+    pub(crate) async fn read_now(&self, contents: &[u8]) -> Option<Read> {
         let _turn = self.reads.acquire().await.expect("it's never closed");
         let answer = match self.thumbnails.run_command(&[COMMAND], contents).await {
             Ok(answer) => answer,

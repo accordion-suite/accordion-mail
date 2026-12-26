@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "accordion-core"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#a5ff2ef2ae763bc9b5c62b222c92b64baa63e46d"
+source = "git+https://github.com/accordion-suite/accordion-core#051d780be4d74470cb98f7449de993a5726b5dbd"
 dependencies = [
  "accordion-sandbox",
  "accordion-types",
@@ -86,7 +86,7 @@ dependencies = [
 [[package]]
 name = "accordion-module"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#a5ff2ef2ae763bc9b5c62b222c92b64baa63e46d"
+source = "git+https://github.com/accordion-suite/accordion-core#051d780be4d74470cb98f7449de993a5726b5dbd"
 dependencies = [
  "accordion-core",
  "accordion-types",
@@ -100,7 +100,7 @@ dependencies = [
 [[package]]
 name = "accordion-sandbox"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#a5ff2ef2ae763bc9b5c62b222c92b64baa63e46d"
+source = "git+https://github.com/accordion-suite/accordion-core#051d780be4d74470cb98f7449de993a5726b5dbd"
 dependencies = [
  "landlock",
  "libc",
@@ -113,7 +113,7 @@ dependencies = [
 [[package]]
 name = "accordion-types"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#a5ff2ef2ae763bc9b5c62b222c92b64baa63e46d"
+source = "git+https://github.com/accordion-suite/accordion-core#051d780be4d74470cb98f7449de993a5726b5dbd"
 dependencies = [
  "serde",
  "uuid",
