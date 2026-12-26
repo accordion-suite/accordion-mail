@@ -47,6 +47,8 @@ pub(crate) enum FromImap {
     /// Something to write to the mail app.
     Send(Vec<u8>),
     Ask(Ask),
+    /// A question with a message's bytes, for [`Ask::Append`].
+    AskWith(Ask, Vec<u8>),
 }
 
 /// A message's flags, as bits.
@@ -56,6 +58,9 @@ pub(crate) const ANSWERED: u8 = 4;
 pub(crate) const DRAFT: u8 = 8;
 pub(crate) const FORWARDED: u8 = 16;
 pub(crate) const ALL_FLAGS: u8 = SEEN | FLAGGED | ANSWERED | DRAFT | FORWARDED;
+/// Marked to leave the folder at the next EXPUNGE. Unlike the others, it's
+/// the message's in one folder only.
+pub(crate) const DELETED: u8 = 32;
 
 /// A message in a folder: its UID, its flags, and its modseq.
 pub(crate) type Entry = (u32, u8, u64);
@@ -64,13 +69,20 @@ pub(crate) type Entry = (u32, u8, u64);
 #[serde(tag = "ask", rename_all = "snake_case")]
 pub(crate) enum Ask {
     /// Whether a mail app password is right. `username` may be an address.
-    SignIn { username: String, password: String },
+    SignIn {
+        username: String,
+        password: String,
+    },
     /// The person's folders.
     Folders,
     /// How many messages a folder has, and how many are unseen.
-    Status { folder: Uuid },
+    Status {
+        folder: Uuid,
+    },
     /// Everything in a folder, for opening it.
-    Open { folder: Uuid },
+    Open {
+        folder: Uuid,
+    },
     /// What changed in a folder after `modseq`, and messages from
     /// `uid_next` on.
     Since {
@@ -79,7 +91,10 @@ pub(crate) enum Ask {
         uid_next: u32,
     },
     /// The size of each message, and when it arrived.
-    Facts { folder: Uuid, uids: Vec<u32> },
+    Facts {
+        folder: Uuid,
+        uids: Vec<u32>,
+    },
     /// A message's bytes, or only its header.
     Contents {
         folder: Uuid,
@@ -101,6 +116,40 @@ pub(crate) enum Ask {
         folder: Uuid,
         field: Field,
         text: String,
+    },
+    /// Copies messages to another folder, or with `copy` false, moves
+    /// them there.
+    Move {
+        from: Uuid,
+        uids: Vec<u32>,
+        to: Uuid,
+        copy: bool,
+    },
+    /// Takes the messages marked deleted out of a folder, or only those of
+    /// `uids` that are marked.
+    Expunge {
+        folder: Uuid,
+        uids: Option<Vec<u32>>,
+    },
+    /// Keeps a message, whose bytes come with the question, in a folder.
+    /// `message_id` is the one the message gives, for one saved to Sent.
+    Append {
+        folder: Uuid,
+        flags: u8,
+        /// When it arrived, in seconds since 1970, if the app says.
+        date: Option<i64>,
+        message_id: Option<String>,
+    },
+    /// Makes a label, by its name as the person sees it.
+    Create {
+        name: String,
+    },
+    Rename {
+        folder: Uuid,
+        name: String,
+    },
+    Delete {
+        folder: Uuid,
     },
 }
 
@@ -164,6 +213,9 @@ pub(crate) enum Reply {
     Status {
         messages: u32,
         unseen: u32,
+        /// Marked deleted.
+        #[serde(default)]
+        deleted: u32,
         uid_next: u32,
         uid_validity: u32,
         modseq: u64,
@@ -192,6 +244,24 @@ pub(crate) enum Reply {
     Uids {
         uids: Vec<u32>,
     },
+    /// After [`Ask::Move`]: the UID validity of the folder they went to,
+    /// each message's UID there by its UID where it was, and the UIDs that
+    /// left where they were.
+    Moved {
+        uid_validity: u32,
+        copied: Vec<(u32, u32)>,
+        gone: Vec<u32>,
+    },
+    /// The UIDs that left the folder.
+    Expunged {
+        gone: Vec<u32>,
+    },
+    /// Where a message was kept, or the copy Mail already had.
+    Appended {
+        uid_validity: u32,
+        uid: u32,
+    },
+    Done,
 }
 
 const HELLO: u8 = 1;
@@ -201,6 +271,7 @@ const ANSWER: u8 = 4;
 const CHANGED: u8 = 5;
 const SEND: u8 = 10;
 const ASK: u8 = 11;
+const ASK_WITH: u8 = 12;
 
 impl ToImap {
     pub(crate) fn encode(&self) -> Vec<u8> {
@@ -208,16 +279,7 @@ impl ToImap {
             Self::Hello(hello) => frame(HELLO, &json(hello)),
             Self::Data(bytes) => frame(DATA, bytes),
             Self::Closed => frame(CLOSED, &[]),
-            Self::Answer(reply, bytes) => {
-                let reply = json(reply);
-                let mut contents = Vec::with_capacity(reply.len() + bytes.len() + 4);
-                contents.extend_from_slice(
-                    &u32::try_from(reply.len()).unwrap_or(u32::MAX).to_be_bytes(),
-                );
-                contents.extend_from_slice(&reply);
-                contents.extend_from_slice(bytes);
-                frame(ANSWER, &contents)
-            }
+            Self::Answer(reply, bytes) => frame(ANSWER, &with_bytes(&json(reply), bytes)),
             Self::Changed => frame(CHANGED, &[]),
         }
     }
@@ -228,14 +290,8 @@ impl ToImap {
             DATA => Self::Data(contents),
             CLOSED => Self::Closed,
             ANSWER => {
-                let length = contents
-                    .first_chunk::<4>()
-                    .map(|bytes| u32::from_be_bytes(*bytes) as usize)
-                    .filter(|length| length + 4 <= contents.len())
-                    .ok_or_else(|| bad("an answer without its reply"))?;
-                let reply = parse(&contents[4..4 + length])?;
-                contents.drain(..4 + length);
-                Self::Answer(reply, contents)
+                let reply = split_bytes(&mut contents)?;
+                Self::Answer(parse(&reply)?, contents)
             }
             CHANGED => Self::Changed,
             _ => return Err(bad("an unknown frame")),
@@ -262,13 +318,18 @@ impl FromImap {
         match self {
             Self::Send(bytes) => frame(SEND, bytes),
             Self::Ask(ask) => frame(ASK, &json(ask)),
+            Self::AskWith(ask, bytes) => frame(ASK_WITH, &with_bytes(&json(ask), bytes)),
         }
     }
 
-    pub(crate) fn decode(kind: u8, contents: Vec<u8>) -> io::Result<Self> {
+    pub(crate) fn decode(kind: u8, mut contents: Vec<u8>) -> io::Result<Self> {
         Ok(match kind {
             SEND => Self::Send(contents),
             ASK => Self::Ask(parse(&contents)?),
+            ASK_WITH => {
+                let ask = split_bytes(&mut contents)?;
+                Self::AskWith(parse(&ask)?, contents)
+            }
             _ => return Err(bad("an unknown frame")),
         })
     }
@@ -277,6 +338,28 @@ impl FromImap {
         to.write_all(&self.encode())?;
         to.flush()
     }
+}
+
+/// JSON, then bytes, with the JSON's length first.
+fn with_bytes(json: &[u8], bytes: &[u8]) -> Vec<u8> {
+    let mut contents = Vec::with_capacity(json.len() + bytes.len() + 4);
+    contents.extend_from_slice(&u32::try_from(json.len()).unwrap_or(u32::MAX).to_be_bytes());
+    contents.extend_from_slice(json);
+    contents.extend_from_slice(bytes);
+    contents
+}
+
+/// Takes the JSON off the front of what [`with_bytes`] wrote, leaving the
+/// bytes.
+fn split_bytes(contents: &mut Vec<u8>) -> io::Result<Vec<u8>> {
+    let length = contents
+        .first_chunk::<4>()
+        .map(|bytes| u32::from_be_bytes(*bytes) as usize)
+        .filter(|length| length + 4 <= contents.len())
+        .ok_or_else(|| bad("a frame without its JSON"))?;
+    let json = contents[4..4 + length].to_vec();
+    contents.drain(..4 + length);
+    Ok(json)
 }
 
 #[cfg(test)]
@@ -322,6 +405,22 @@ mod tests {
         let (kind, length) = head(encoded[..5].try_into().unwrap()).unwrap();
         assert_eq!(length, encoded.len() - 5);
         assert_eq!(FromImap::decode(kind, encoded[5..].to_vec()).unwrap(), ask);
+
+        let append = FromImap::AskWith(
+            Ask::Append {
+                folder: Uuid::nil(),
+                flags: SEEN | DRAFT,
+                date: Some(1_800_000_000),
+                message_id: Some("a@b".into()),
+            },
+            b"Subject: Hi\r\n\r\nHello.\r\n".to_vec(),
+        );
+        let encoded = append.encode();
+        let (kind, _) = head(encoded[..5].try_into().unwrap()).unwrap();
+        assert_eq!(
+            FromImap::decode(kind, encoded[5..].to_vec()).unwrap(),
+            append
+        );
     }
 
     #[test]
@@ -329,5 +428,6 @@ mod tests {
         assert!(ToImap::decode(ANSWER, vec![0, 0, 0, 200, b'{']).is_err());
         assert!(FromImap::decode(99, Vec::new()).is_err());
         assert!(FromImap::decode(ASK, b"{\"ask\":\"everyone\"}".to_vec()).is_err());
+        assert!(FromImap::decode(ASK_WITH, vec![0, 0, 1, 0, b'{']).is_err());
     }
 }

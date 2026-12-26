@@ -94,6 +94,7 @@ static MIGRATIONS: &[Migration] = &[
     rules::MIGRATION,
     view::MIGRATION,
     apps::MIGRATION,
+    apps::DELETED_MIGRATION,
 ];
 
 /// The commands [`answer`] knows.

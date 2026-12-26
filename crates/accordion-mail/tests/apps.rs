@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use accordion_core::identity::AppPasswordUse;
+use accordion_mail::{Error, Role};
 use common::Server;
 use common::world::World;
 use serde_json::json;
@@ -187,18 +188,15 @@ Message-ID: <2@home.example.com>\r\nContent-Type: multipart/mixed; boundary=\"b\
     // Labels are folders, nested at their slashes, and Mail's own are
     // marked for what they are.
     let listed = app.ok("LIST \"\" \"*\"").await;
-    assert_eq!(listed[0], "* LIST (\\HasNoChildren) \"/\" \"INBOX\"");
+    assert_eq!(listed[0], "* LIST (\\NoInferiors) \"/\" \"INBOX\"");
     let has = |text: &str| listed.iter().any(|line| line == text);
+    assert!(has("* LIST (\\NoInferiors) \"/\" \"INBOX\""), "{listed:#?}");
     assert!(
-        has("* LIST (\\HasNoChildren) \"/\" \"INBOX\""),
+        has("* LIST (\\NoInferiors \\Sent) \"/\" \"Sent\""),
         "{listed:#?}"
     );
     assert!(
-        has("* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent\""),
-        "{listed:#?}"
-    );
-    assert!(
-        has("* LIST (\\HasNoChildren \\Junk) \"/\" \"Spam\""),
+        has("* LIST (\\NoInferiors \\Junk) \"/\" \"Spam\""),
         "{listed:#?}"
     );
     assert!(has("* LIST (\\HasChildren) \"/\" \"Work\""), "{listed:#?}");
@@ -294,8 +292,11 @@ Message-ID: <2@home.example.com>\r\nContent-Type: multipart/mixed; boundary=\"b\
         .command("UID STORE 2 (UNCHANGEDSINCE 1) -FLAGS (\\Flagged)")
         .await;
     assert!(done.starts_with("OK [MODIFIED 2]"), "{done}");
-    let (_, done) = app.command("STORE 1 +FLAGS (\\Deleted)").await;
-    assert!(done.starts_with("NO [CANNOT]"), "{done}");
+    // Deleted is the folder's, until an EXPUNGE.
+    app.ok("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    assert_eq!(app.ok("SEARCH DELETED").await, ["* SEARCH 1"]);
+    assert_eq!(app.ok("SEARCH UNDELETED").await, ["* SEARCH 2"]);
+    app.ok("STORE 1 -FLAGS.SILENT (\\Deleted)").await;
 
     // Searches ask Mail's index for words, and the rest the folder knows.
     assert_eq!(app.ok("SEARCH SUBJECT lunch").await, ["* SEARCH 1"]);
@@ -532,6 +533,289 @@ async fn mail_apps_hear_changes_while_they_wait() {
         again.ok("STATUS Drafts (MESSAGES)").await,
         ["* STATUS \"Drafts\" (MESSAGES 0)"]
     );
+}
+
+#[tokio::test]
+async fn mail_apps_move_copy_and_delete_by_mails_rules() {
+    let world = World::new();
+    let mut server = common::start_in(&world).await;
+    let sam = server.sam;
+    let lunch = server.deliver(sam, &message("Lunch", 1, "Noodles?")).await;
+    let trip = server.deliver(sam, &message("Trip", 2, "Mountains.")).await;
+    let news = server.deliver(sam, &message("News", 3, "Weekly.")).await;
+    let old = server.deliver(sam, &message("Old", 4, "Last year.")).await;
+    let archive = server.store.mailbox(sam, Role::Archive).await.unwrap();
+    let trash = server.store.mailbox(sam, Role::Trash).await.unwrap();
+    let inbox = server.store.mailbox(sam, Role::Inbox).await.unwrap();
+    server
+        .store
+        .arrange(sam, &[old], &[archive], &[])
+        .await
+        .unwrap();
+    server.restart().await;
+    server.settle().await;
+    let password = mail_password(&server).await;
+    let in_boxes = async |id| server.store.message(sam, id).await.unwrap().mailboxes;
+
+    let mut app = App::connect(&world, "192.168.1.20", true).await;
+    let signed = app.ok(&format!("LOGIN sam {password}")).await;
+    let capabilities = app.ok("CAPABILITY").await;
+    assert!(
+        capabilities[0].contains(" MOVE") && capabilities[0].contains(" UIDPLUS"),
+        "{signed:#?} {capabilities:#?}"
+    );
+
+    // A new folder is a label on the web, and none goes inside Mail's own.
+    app.ok("CREATE Work").await;
+    let work = server
+        .store
+        .mailboxes(sam)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|mailbox| mailbox.name == "Work")
+        .unwrap()
+        .id;
+    let (_, done) = app.command("CREATE Work").await;
+    assert!(done.starts_with("NO [ALREADYEXISTS]"), "{done}");
+    let (_, done) = app.command("CREATE Trash/Old").await;
+    assert!(done.starts_with("NO [CANNOT]"), "{done}");
+    let listed = app.ok("LIST \"\" \"*\"").await;
+    assert!(
+        listed.contains(&"* LIST (\\NoInferiors \\Trash) \"/\" \"Trash\"".to_owned()),
+        "{listed:#?}"
+    );
+
+    // Copying adds a label.
+    app.ok("SELECT INBOX").await;
+    let (_, done) = app.command("UID COPY 1 Work").await;
+    assert!(
+        done.starts_with("OK [COPYUID ") && done.ends_with(" 1 1] Copied"),
+        "{done}"
+    );
+    assert_eq!(in_boxes(lunch).await, [inbox, work].into());
+
+    // Moving takes a message out of one folder and into the other, and the
+    // app hears it leave at once.
+    let moved = app.ok("UID MOVE 2 Work").await;
+    assert!(
+        moved
+            .iter()
+            .any(|line| line.starts_with("* OK [COPYUID ") && line.ends_with(" 2 2] Moved")),
+        "{moved:#?}"
+    );
+    assert!(moved.contains(&"* 2 EXPUNGE".to_owned()), "{moved:#?}");
+    assert_eq!(in_boxes(trip).await, [work].into());
+
+    // Into Trash does what Trash does on the web: out of everything else.
+    let moved = app.ok("UID MOVE 1 Trash").await;
+    assert!(moved.contains(&"* 1 EXPUNGE".to_owned()), "{moved:#?}");
+    assert_eq!(in_boxes(lunch).await, [trash].into());
+
+    // Deleting elsewhere takes a message out of that folder only. With
+    // nowhere else to be, it's archived.
+    let stored = app.ok("STORE 1 +FLAGS (\\Deleted)").await;
+    assert_eq!(stored, ["* 1 FETCH (FLAGS (\\Deleted))"]);
+    let status = app.ok("STATUS INBOX (MESSAGES DELETED)").await;
+    assert_eq!(status, ["* STATUS \"INBOX\" (MESSAGES 1 DELETED 1)"]);
+    let expunged = app.ok("EXPUNGE").await;
+    assert!(
+        expunged.contains(&"* 1 EXPUNGE".to_owned()),
+        "{expunged:#?}"
+    );
+    assert_eq!(in_boxes(news).await, [archive].into());
+
+    // In Archive, with nowhere else to be, it goes to Trash.
+    app.ok("SELECT Archive").await;
+    app.ok("STORE 1:* +FLAGS.SILENT (\\Deleted)").await;
+    let expunged = app.ok("EXPUNGE").await;
+    assert_eq!(expunged, ["* 2 EXPUNGE", "* 1 EXPUNGE"]);
+    assert_eq!(in_boxes(old).await, [trash].into());
+    assert_eq!(in_boxes(news).await, [trash].into());
+
+    // In Trash, deleting is for good: UID EXPUNGE only what it names, and
+    // CLOSE the rest without a word.
+    app.ok("SELECT Trash").await;
+    app.ok("UID STORE 1:* +FLAGS.SILENT (\\Deleted)").await;
+    let expunged = app.ok("UID EXPUNGE 1").await;
+    assert_eq!(expunged, ["* 1 EXPUNGE"]);
+    assert!(matches!(
+        server.store.message(sam, lunch).await,
+        Err(Error::NotFound)
+    ));
+    assert!(server.store.message(sam, old).await.is_ok());
+    assert_eq!(app.ok("CLOSE").await, Vec::<String>::new());
+    for gone in [old, news] {
+        assert!(matches!(
+            server.store.message(sam, gone).await,
+            Err(Error::NotFound)
+        ));
+    }
+
+    // Folders rename and delete as labels do, once nothing's inside.
+    app.ok("RENAME Work Projects").await;
+    app.ok("CREATE Projects/2026/").await;
+    let (_, done) = app.command("DELETE Projects").await;
+    assert!(done.starts_with("NO [INUSE]"), "{done}");
+    app.ok("DELETE Projects/2026").await;
+    app.ok("DELETE Projects").await;
+    assert_eq!(in_boxes(trip).await, [archive].into());
+    assert!(
+        server
+            .store
+            .mailboxes(sam)
+            .await
+            .unwrap()
+            .iter()
+            .all(|mailbox| mailbox.role.is_some())
+    );
+    for refused in ["DELETE INBOX", "RENAME Sent Gone", "DELETE Trash"] {
+        let (_, done) = app.command(refused).await;
+        assert!(done.starts_with("NO [CANNOT]"), "{refused}: {done}");
+    }
+    app.ok("SELECT Archive").await;
+    let (_, done) = app.command("UID MOVE 1:* Snoozed").await;
+    assert!(done.starts_with("NO [CANNOT]"), "{done}");
+}
+
+#[tokio::test]
+async fn mail_apps_save_drafts_both_ways_and_one_sent_copy() {
+    let world = World::new();
+    let server = common::start_in(&world).await;
+    let sam = server.sam;
+    let password = mail_password(&server).await;
+    let bearer = server.sign_in(sam).await;
+    let mut app = App::connect(&world, "192.168.1.20", true).await;
+    app.ok(&format!("LOGIN sam {password}")).await;
+
+    // An app's draft, with a file, shows in Drafts on the web.
+    let draft = "From: Sam <sam@home.example.com>\r\nTo: Alex <alex@home.example.com>\r\n\
+Subject: Plans\r\nMessage-ID: <d1@app.example>\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+--b\r\nContent-Type: multipart/related; boundary=\"r\"\r\n\r\n\
+--r\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>See you soon. <img src=\"cid:map@app.example\" alt=\"Map\"></p>\r\n\
+--r\r\nContent-Type: image/png; name=\"map.png\"\r\nContent-ID: <map@app.example>\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\r\n--r--\r\n\
+--b\r\nContent-Type: application/pdf; name=\"plan.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERg==\r\n--b--\r\n";
+    app.send(&format!(
+        "a1 APPEND Drafts (\\Draft \\Seen) {{{}}}\r\n",
+        draft.len()
+    ))
+    .await;
+    assert_eq!(app.line().await, "+ Ready\r\n");
+    app.send(&format!("{draft}\r\n")).await;
+    let done = app.line().await;
+    assert!(done.starts_with("a1 OK [APPENDUID "), "{done}");
+    server.settle().await;
+    let (status, list) = server
+        .api(&bearer, "GET", "/conversations?in=drafts", None)
+        .await;
+    assert!(status.is_success(), "{list}");
+    let thread = list["conversations"][0]["id"].as_str().unwrap().to_owned();
+    let (status, conversation) = server
+        .api(
+            &bearer,
+            "GET",
+            &format!("/conversations/{thread}?in=drafts"),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{conversation}");
+    let theirs = &conversation["messages"][0];
+    assert_eq!(theirs["draft"], true, "{conversation}");
+    let theirs = theirs["id"].as_str().unwrap().to_owned();
+
+    // Opening it on the web makes a draft of Mail's own in its place, in
+    // the same conversation.
+    let (status, ours) = server
+        .api(&bearer, "GET", &format!("/drafts/{theirs}"), None)
+        .await;
+    assert!(status.is_success(), "{ours}");
+    assert_ne!(ours["id"], theirs.as_str());
+    assert_eq!(ours["conversation"], thread.as_str(), "{ours}");
+    assert_eq!(ours["subject"], "Plans");
+    assert_eq!(ours["to"][0]["address"], "alex@home.example.com");
+    assert!(
+        ours["text"].as_str().unwrap().contains("See you soon."),
+        "{ours}"
+    );
+    // The picture shows where it did, and the file comes along.
+    let files = ours["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{ours}");
+    let picture = files.iter().find(|file| file["inline"] == true).unwrap();
+    assert_eq!(picture["name"], "map.png", "{ours}");
+    let shown = format!(
+        "cid:f{}.{}@accordion",
+        picture["number"],
+        ours["id"].as_str().unwrap().replace('-', "")
+    );
+    assert!(ours["html"].as_str().unwrap().contains(&shown), "{ours}");
+    assert!(
+        files.iter().any(|file| file["name"] == "plan.pdf"),
+        "{ours}"
+    );
+    let theirs: accordion_types::MessageId = theirs.parse().unwrap();
+    assert!(matches!(
+        server.store.message(sam, theirs).await,
+        Err(Error::NotFound)
+    ));
+
+    // The app sees Mail's draft in its place, and deleting it there
+    // deletes it for good.
+    let opened = app.ok("SELECT Drafts").await;
+    assert!(opened.contains(&"* 1 EXISTS".to_owned()), "{opened:#?}");
+    app.ok("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    app.ok("EXPUNGE").await;
+    let path = format!("/drafts/{}", ours["id"].as_str().unwrap());
+    let (status, _) = server.api(&bearer, "GET", &path, None).await;
+    assert!(status.is_client_error(), "{status}");
+
+    // A copy an app saves to Sent of what Mail sent is dropped.
+    let written = json!({ "to": [{ "name": null, "address": "alex@home.example.com" }], "subject": "Tickets", "html": "<div>Got them.</div>", "text": "Got them." });
+    let (status, saved) = server.api(&bearer, "POST", "/drafts", Some(written)).await;
+    assert!(status.is_success(), "{saved}");
+    let path = format!("/drafts/{}/send", saved["id"].as_str().unwrap());
+    let send = json!({ "version": saved["version"] });
+    let (status, answer) = server.api(&bearer, "POST", &path, Some(send)).await;
+    assert!(status.is_success(), "{answer}");
+    server.settle().await;
+    let sent_box = server.store.mailbox(sam, Role::Sent).await.unwrap();
+    let sent = server.store.messages(sam, sent_box, 10).await.unwrap();
+    assert_eq!(sent.len(), 1);
+    let (_, read) = server.read(sam, sent[0].id).await;
+    let message_id = read.message_id.unwrap();
+    let copy = format!(
+        "From: {SAM}\r\nTo: alex@home.example.com\r\nSubject: Tickets\r\nMessage-ID: <{message_id}>\r\n\r\nGot them.\r\n"
+    );
+    app.send(&format!(
+        "a2 APPEND Sent (\\Seen) {{{}+}}\r\n{copy}\r\n",
+        copy.len()
+    ))
+    .await;
+    let done = app.line().await;
+    assert!(
+        done.starts_with("a2 OK [APPENDUID ") && done.contains(" 1] Saved"),
+        "{done}"
+    );
+    assert_eq!(
+        app.ok("STATUS Sent (MESSAGES)").await,
+        ["* STATUS \"Sent\" (MESSAGES 1)"]
+    );
+    // Anything else saved to Sent is kept.
+    let other = message("Elsewhere", 9, "Sent another way.");
+    app.send(&format!(
+        "a3 APPEND Sent {{{}+}}\r\n{other}\r\n",
+        other.len()
+    ))
+    .await;
+    let done = app.line().await;
+    assert!(done.starts_with("a3 OK [APPENDUID "), "{done}");
+    assert_eq!(
+        app.ok("STATUS Sent (MESSAGES)").await,
+        ["* STATUS \"Sent\" (MESSAGES 2)"]
+    );
+    let (_, done) = app.command("APPEND Nowhere {5+}\r\nHello").await;
+    assert!(done.starts_with("NO [TRYCREATE]"), "{done}");
 }
 
 fn base64(text: &str) -> String {

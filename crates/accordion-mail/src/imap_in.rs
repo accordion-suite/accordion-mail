@@ -5,10 +5,8 @@
 //!
 //! `imap-codec` reads each command. This keeps the open folder's UIDs and
 //! flags, turns sequence numbers into UIDs, reads messages to answer for
-//! their structure and parts, and asks the server for the rest.
-//!
-//! Changing folders, deleting, and saving messages come in a later part:
-//! until then, those commands say so.
+//! their structure and parts, and asks the server for the rest, including
+//! every change.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
@@ -25,6 +23,8 @@ use imap_codec::imap_types::command::{
     Command, CommandBody, FetchModifier, SelectParameter, StoreModifier,
 };
 use imap_codec::imap_types::core::LiteralMode;
+use imap_codec::imap_types::datetime::DateTime;
+use imap_codec::imap_types::extensions::binary::LiteralOrLiteral8;
 use imap_codec::imap_types::fetch::{
     Macro, MacroOrMessageDataItemNames, MessageDataItemName, Section,
 };
@@ -36,9 +36,10 @@ use imap_codec::imap_types::status::StatusDataItemName;
 use imap_codec::{AuthenticateDataCodec, CommandCodec, IdleDoneCodec};
 use mail_parser::MessageParser;
 
+use crate::imap::decode_utf7;
 use crate::imap_frames::{
-    ANSWERED, Ask, Changes, DRAFT, Entry, FLAGGED, FORWARDED, Field, Folder, FromImap, Hello,
-    Opened, Reply, SEEN, ToImap,
+    ANSWERED, Ask, Changes, DELETED, DRAFT, Entry, FLAGGED, FORWARDED, Field, Folder, FromImap,
+    Hello, Opened, Reply, SEEN, ToImap,
 };
 use crate::imap_out::{
     Wanted, body_structure, encode_utf7, envelope, flags, header_end, header_fields, internal_date,
@@ -47,9 +48,9 @@ use crate::imap_out::{
 
 pub const COMMAND: &str = "mail-imap";
 
-/// The longest command, with its literals. Saving messages, which takes
-/// larger ones, comes later.
-const MAX_COMMAND: u32 = 8 * 1024 * 1024;
+/// The longest command, with its literals: a message to save, which can
+/// be as large as Mail keeps, and a little room for the rest.
+const MAX_COMMAND: u32 = (crate::message::MAX_MESSAGE + 64 * 1024) as u32;
 
 /// How much a mail app can send ahead while a command is answered.
 const MAX_WAITING: usize = 16 * 1024 * 1024;
@@ -165,8 +166,17 @@ impl Channel {
 
     /// Asks the server, keeping whatever the mail app sends meanwhile.
     fn ask(&mut self, ask: Ask) -> io::Result<(Reply, Vec<u8>)> {
+        self.question(FromImap::Ask(ask))
+    }
+
+    /// Asks the server, with bytes for it.
+    fn ask_with(&mut self, ask: Ask, bytes: Vec<u8>) -> io::Result<(Reply, Vec<u8>)> {
+        self.question(FromImap::AskWith(ask, bytes))
+    }
+
+    fn question(&mut self, question: FromImap) -> io::Result<(Reply, Vec<u8>)> {
         self.flush()?;
-        FromImap::Ask(ask).write(&mut self.stream)?;
+        question.write(&mut self.stream)?;
         loop {
             match self.frame()? {
                 ToImap::Answer(reply, bytes) => return Ok((reply, bytes)),
@@ -347,7 +357,7 @@ impl Session {
             "CHILDREN",
         ];
         if self.signed_in {
-            words.extend(["SPECIAL-USE", "CONDSTORE", "QRESYNC"]);
+            words.extend(["SPECIAL-USE", "CONDSTORE", "QRESYNC", "MOVE", "UIDPLUS"]);
         } else if self.hello.sign_in {
             words.extend(["SASL-IR", "AUTH=PLAIN"]);
         } else {
@@ -516,13 +526,37 @@ impl Session {
                 Some(done) => all(done),
                 None => return Ok(None),
             },
-            CommandBody::Create { .. }
-            | CommandBody::Delete { .. }
-            | CommandBody::Rename { .. }
-            | CommandBody::Append { .. } => all(no(
-                "[CANNOT] Accordion doesn't change folders from mail apps yet",
-            )),
-            CommandBody::Close | CommandBody::Unselect => {
+            CommandBody::Create { mailbox } => all(self.create(&mailbox)?),
+            CommandBody::Delete { mailbox } => all(self.delete(&mailbox)?),
+            CommandBody::Rename { from, to } => all(self.rename(&from, &to)?),
+            CommandBody::Append {
+                mailbox,
+                flags,
+                date,
+                message,
+            } => {
+                let bytes = match &message {
+                    LiteralOrLiteral8::Literal(literal) => literal.data(),
+                    LiteralOrLiteral8::Literal8(literal) => literal.data.as_ref(),
+                };
+                all(self.append(&mailbox, &flags, date.as_ref(), bytes)?)
+            }
+            CommandBody::Close => {
+                // What's marked deleted goes, without a word.
+                let writable = self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| !selected.read_only);
+                if writable {
+                    let _ = self.expunge(None, true)?;
+                }
+                let done = match self.selected.take() {
+                    Some(_) => Ok("Closed".into()),
+                    None => bad("No folder is open"),
+                };
+                all(done)
+            }
+            CommandBody::Unselect => {
                 let done = match self.selected.take() {
                     Some(_) => Ok("Closed".into()),
                     None => bad("No folder is open"),
@@ -579,12 +613,20 @@ impl Session {
                     },
                 })
             }
-            CommandBody::Expunge
-            | CommandBody::ExpungeUid { .. }
-            | CommandBody::Copy { .. }
-            | CommandBody::Move { .. } => all(no(
-                "[CANNOT] Accordion doesn't change folders from mail apps yet",
-            )),
+            CommandBody::Expunge => all(self.expunge(None, false)?),
+            CommandBody::ExpungeUid { sequence_set } => {
+                all(self.expunge(Some(&sequence_set), false)?)
+            }
+            CommandBody::Copy {
+                sequence_set,
+                mailbox,
+                uid,
+            } => all(self.copy(&sequence_set, &mailbox, uid, true)?),
+            CommandBody::Move {
+                sequence_set,
+                mailbox,
+                uid,
+            } => all(self.copy(&sequence_set, &mailbox, uid, false)?),
             _ => all(bad("Accordion doesn't know that command")),
         };
         Ok(outcome)
@@ -786,10 +828,12 @@ impl Session {
             }
             let prefix = format!("{}/", lower[index]);
             let children = lower.iter().any(|other| other.starts_with(&prefix));
-            let mut attributes = vec![if children {
-                "\\HasChildren"
-            } else {
-                "\\HasNoChildren"
+            // Labels don't go inside Mail's own folders, so an app that
+            // deletes a folder by moving it into Trash deletes it instead.
+            let mut attributes = vec![match (children, folder.role.is_some()) {
+                (true, _) => "\\HasChildren",
+                (false, true) => "\\NoInferiors",
+                (false, false) => "\\HasNoChildren",
             }];
             if let Some(special) = folder.role.as_deref().and_then(special_use) {
                 attributes.push(special);
@@ -810,15 +854,16 @@ impl Session {
             Ok(folder) => folder,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let (messages, unseen, uid_next, uid_validity, modseq) =
+        let (messages, unseen, deleted, uid_next, uid_validity, modseq) =
             match self.channel.ask(Ask::Status { folder: folder.id })?.0 {
                 Reply::Status {
                     messages,
                     unseen,
+                    deleted,
                     uid_next,
                     uid_validity,
                     modseq,
-                } => (messages, unseen, uid_next, uid_validity, modseq),
+                } => (messages, unseen, deleted, uid_next, uid_validity, modseq),
                 Reply::No { text } => return Ok(no(text)),
                 _ => return Ok(no("Accordion couldn't count that folder")),
             };
@@ -832,7 +877,7 @@ impl Session {
                     parts.push(format!("UIDVALIDITY {uid_validity}"))
                 }
                 StatusDataItemName::Unseen => parts.push(format!("UNSEEN {unseen}")),
-                StatusDataItemName::Deleted => parts.push("DELETED 0".into()),
+                StatusDataItemName::Deleted => parts.push(format!("DELETED {deleted}")),
                 StatusDataItemName::HighestModSeq => parts.push(format!("HIGHESTMODSEQ {modseq}")),
                 _ => {}
             }
@@ -892,7 +937,7 @@ impl Session {
             .line("* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)")?;
         let permanent = match read_only {
             true => "()",
-            false => "(\\Answered \\Flagged \\Seen $Forwarded)",
+            false => "(\\Answered \\Flagged \\Deleted \\Seen $Forwarded)",
         };
         self.channel
             .line(&format!("* OK [PERMANENTFLAGS {permanent}] Flags kept"))?;
@@ -1553,9 +1598,7 @@ impl Session {
                 Flag::Keyword(keyword) if keyword.as_ref().eq_ignore_ascii_case("$Forwarded") => {
                     bits |= FORWARDED
                 }
-                Flag::Deleted => {
-                    return Ok(no("[CANNOT] Accordion doesn't delete from mail apps yet"));
-                }
+                Flag::Deleted => bits |= DELETED,
                 // Drafts are Mail's to say, and other keywords aren't kept.
                 _ => {}
             }
@@ -1567,7 +1610,7 @@ impl Session {
         if unchanged_since.is_some() {
             self.condstore = true;
         }
-        let kept = SEEN | FLAGGED | ANSWERED | FORWARDED;
+        let kept = SEEN | FLAGGED | ANSWERED | FORWARDED | DELETED;
         let (add, remove) = match kind {
             StoreType::Add => (bits, 0),
             StoreType::Remove => (0, bits),
@@ -1649,6 +1692,257 @@ impl Session {
             )));
         }
         Ok(Ok("STORE done".into()))
+    }
+
+    /// COPY, or with `copy` false, MOVE.
+    fn copy(
+        &mut self,
+        set: &SequenceSet,
+        mailbox: &Mailbox<'_>,
+        uid: bool,
+        copy: bool,
+    ) -> io::Result<Done> {
+        let places = match self.resolve(set, uid) {
+            Ok(places) => places,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let selected = self.selected.as_ref().expect("resolved");
+        if !copy && selected.read_only {
+            return Ok(no("The folder is open to read only"));
+        }
+        let uids: Vec<u32> = places
+            .iter()
+            .map(|&place| selected.messages[place].0)
+            .collect();
+        let from = selected.folder.id;
+        let Ok(to) = self.find_folder(mailbox)? else {
+            return Ok(no("[TRYCREATE] There's no folder by that name"));
+        };
+        let verb = if copy { "Copied" } else { "Moved" };
+        if uids.is_empty() {
+            return Ok(Ok(format!("{verb} nothing")));
+        }
+        let ask = Ask::Move {
+            from,
+            uids,
+            to: to.id,
+            copy,
+        };
+        let (uid_validity, copied, gone) = match self.channel.ask(ask)?.0 {
+            Reply::Moved {
+                uid_validity,
+                copied,
+                gone,
+            } => (uid_validity, copied, gone),
+            Reply::No { text } => return Ok(no(text)),
+            _ => return Ok(no("Accordion couldn't do that")),
+        };
+        // Look again once it's done, for what else changed.
+        self.channel.changed = true;
+        let code = match copied.is_empty() {
+            true => String::new(),
+            false => {
+                let (from, to) = copy_uids(&copied);
+                format!("[COPYUID {uid_validity} {from} {to}] ")
+            }
+        };
+        if copy {
+            return Ok(Ok(format!("{code}{verb}")));
+        }
+        if !code.is_empty() {
+            self.channel.line(&format!("* OK {code}{verb}"))?;
+        }
+        // MOVE tells what left at once.
+        let selected = self.selected.as_mut().expect("resolved");
+        for uid in gone {
+            if selected.place(uid).is_some() && !selected.vanished.contains(&uid) {
+                selected.vanished.push(uid);
+            }
+        }
+        self.tell_vanished()?;
+        Ok(Ok(verb.into()))
+    }
+
+    /// EXPUNGE, UID EXPUNGE with a set, or CLOSE's quiet one.
+    fn expunge(&mut self, set: Option<&SequenceSet>, quiet: bool) -> io::Result<Done> {
+        let Some(selected) = &self.selected else {
+            return Ok(bad("Open a folder first"));
+        };
+        if selected.read_only {
+            return Ok(no("The folder is open to read only"));
+        }
+        let folder = selected.folder.id;
+        let uids = match set {
+            None => None,
+            Some(set) => {
+                let places = match self.resolve(set, true) {
+                    Ok(places) => places,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let selected = self.selected.as_ref().expect("resolved");
+                let uids: Vec<u32> = places
+                    .iter()
+                    .map(|&place| selected.messages[place].0)
+                    .collect();
+                if uids.is_empty() {
+                    return Ok(Ok("Nothing to expunge".into()));
+                }
+                Some(uids)
+            }
+        };
+        let gone = match self.channel.ask(Ask::Expunge { folder, uids })?.0 {
+            Reply::Expunged { gone } => gone,
+            Reply::No { text } => return Ok(no(text)),
+            _ => return Ok(no("Accordion couldn't do that")),
+        };
+        self.channel.changed = true;
+        if !quiet {
+            let selected = self.selected.as_mut().expect("still open");
+            for uid in gone {
+                if selected.place(uid).is_some() && !selected.vanished.contains(&uid) {
+                    selected.vanished.push(uid);
+                }
+            }
+            self.tell_vanished()?;
+        }
+        Ok(Ok("Expunged".into()))
+    }
+
+    /// APPEND: keeps a message the app saves, such as a draft.
+    fn append(
+        &mut self,
+        mailbox: &Mailbox<'_>,
+        given: &[Flag<'_>],
+        date: Option<&DateTime>,
+        message: &[u8],
+    ) -> io::Result<Done> {
+        let Ok(folder) = self.find_folder(mailbox)? else {
+            return Ok(no("[TRYCREATE] There's no folder by that name"));
+        };
+        let mut bits = 0;
+        for flag in given {
+            match flag {
+                Flag::Seen => bits |= SEEN,
+                Flag::Flagged => bits |= FLAGGED,
+                Flag::Answered => bits |= ANSWERED,
+                Flag::Draft => bits |= DRAFT,
+                Flag::Keyword(keyword) if keyword.as_ref().eq_ignore_ascii_case("$Forwarded") => {
+                    bits |= FORWARDED
+                }
+                _ => {}
+            }
+        }
+        // For telling a copy of what Mail sent, which Mail kept already.
+        let message_id = match folder.role.as_deref() {
+            Some("sent") => MessageParser::default()
+                .parse_headers(message)
+                .and_then(|parsed| parsed.message_id().map(str::to_owned)),
+            _ => None,
+        };
+        let ask = Ask::Append {
+            folder: folder.id,
+            flags: bits,
+            date: date.map(|date| date.as_ref().timestamp()),
+            message_id,
+        };
+        match self.channel.ask_with(ask, message.to_vec())?.0 {
+            Reply::Appended { uid_validity, uid } => {
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| selected.folder.id == folder.id)
+                {
+                    self.channel.changed = true;
+                }
+                Ok(Ok(format!("[APPENDUID {uid_validity} {uid}] Saved")))
+            }
+            Reply::No { text } => Ok(no(text)),
+            _ => Ok(no("Accordion couldn't save that")),
+        }
+    }
+
+    /// The label a folder name from the app stands for, if a new folder
+    /// can have it: labels don't go inside Mail's own folders.
+    fn label_name(&mut self, mailbox: &Mailbox<'_>) -> io::Result<Result<String, Refusal>> {
+        let raw = match mailbox {
+            Mailbox::Inbox => {
+                return Ok(no(
+                    "[ALREADYEXISTS] There's already a folder with that name",
+                ));
+            }
+            Mailbox::Other(other) => String::from_utf8_lossy(other.inner().as_ref()).into_owned(),
+        };
+        // A slash at the end only says more may go inside.
+        let name = decode_utf7(raw.trim_end_matches('/'));
+        if let Err(refusal) = self.load_folders()? {
+            return Ok(Err(refusal));
+        }
+        let top = name.split('/').next().unwrap_or_default();
+        let own = self
+            .folders
+            .iter()
+            .find(|folder| folder.role.is_some() && folder.name.eq_ignore_ascii_case(top));
+        Ok(match own {
+            Some(_) if top.len() == name.len() => {
+                no("[ALREADYEXISTS] There's already a folder with that name")
+            }
+            Some(folder) => no(format!("[CANNOT] Folders can't go inside {}", folder.name)),
+            None => Ok(name),
+        })
+    }
+
+    fn create(&mut self, mailbox: &Mailbox<'_>) -> io::Result<Done> {
+        let name = match self.label_name(mailbox)? {
+            Ok(name) => name,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.changed_folders(Ask::Create { name }, "Created")
+    }
+
+    fn rename(&mut self, from: &Mailbox<'_>, to: &Mailbox<'_>) -> io::Result<Done> {
+        let folder = match self.find_folder(from)? {
+            Ok(folder) => folder,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if folder.role.is_some() {
+            return Ok(no(format!("[CANNOT] {} can't be renamed", folder.name)));
+        }
+        let name = match self.label_name(to)? {
+            Ok(name) => name,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.changed_folders(
+            Ask::Rename {
+                folder: folder.id,
+                name,
+            },
+            "Renamed",
+        )
+    }
+
+    fn delete(&mut self, mailbox: &Mailbox<'_>) -> io::Result<Done> {
+        let folder = match self.find_folder(mailbox)? {
+            Ok(folder) => folder,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if folder.role.is_some() {
+            return Ok(no(format!("[CANNOT] {} can't be deleted", folder.name)));
+        }
+        self.changed_folders(Ask::Delete { folder: folder.id }, "Deleted")
+    }
+
+    /// Asks for a change to the person's folders.
+    fn changed_folders(&mut self, ask: Ask, done: &str) -> io::Result<Done> {
+        match self.channel.ask(ask)?.0 {
+            Reply::Done => {
+                if let Err(refusal) = self.load_folders()? {
+                    return Ok(Err(refusal));
+                }
+                Ok(Ok(done.into()))
+            }
+            Reply::No { text } => Ok(no(text)),
+            _ => Ok(no("Accordion couldn't change that folder")),
+        }
     }
 
     fn search(&mut self, criteria: &[SearchKey<'_>], uid: bool) -> io::Result<Done> {
@@ -1753,6 +2047,28 @@ fn special_use(role: &str) -> Option<&'static str> {
 
 fn io_refusal(err: io::Error) -> Refusal {
     Refusal::No(format!("[UNAVAILABLE] {err}"))
+}
+
+/// COPYUID's two sets, in the same order: runs where both go up by one
+/// are written as ranges.
+fn copy_uids(pairs: &[(u32, u32)]) -> (String, String) {
+    let mut runs: Vec<((u32, u32), (u32, u32))> = Vec::new();
+    for &(from, to) in pairs {
+        match runs.last_mut() {
+            Some((a, b)) if from == a.1 + 1 && to == b.1 + 1 => {
+                a.1 = from;
+                b.1 = to;
+            }
+            _ => runs.push(((from, from), (to, to))),
+        }
+    }
+    let write = |(start, end): (u32, u32)| match start == end {
+        true => start.to_string(),
+        false => format!("{start}:{end}"),
+    };
+    let from: Vec<String> = runs.iter().map(|run| write(run.0)).collect();
+    let to: Vec<String> = runs.iter().map(|run| write(run.1)).collect();
+    (from.join(","), to.join(","))
 }
 
 /// Whether `set` holds `number`, where `*` is `largest`.
@@ -1963,8 +2279,9 @@ impl Context<'_> {
             SearchKey::Or(a, b) => self.matches(a) || self.matches(b),
             SearchKey::Not(key) => !self.matches(key),
             SearchKey::All | SearchKey::Old => true,
-            SearchKey::New | SearchKey::Recent | SearchKey::Deleted => false,
-            SearchKey::Undeleted => true,
+            SearchKey::New | SearchKey::Recent => false,
+            SearchKey::Deleted => bits & DELETED != 0,
+            SearchKey::Undeleted => bits & DELETED == 0,
             SearchKey::Seen => bits & SEEN != 0,
             SearchKey::Unseen => bits & SEEN == 0,
             SearchKey::Flagged => bits & FLAGGED != 0,
@@ -2034,6 +2351,15 @@ mod tests {
     fn writes_compact_ranges() {
         assert_eq!(uid_ranges(&[7, 1, 2, 3, 9, 10]), "1:3,7,9:10");
         assert_eq!(uid_ranges(&[4]), "4");
+    }
+
+    #[test]
+    fn pairs_copied_uids_in_order() {
+        assert_eq!(
+            copy_uids(&[(1, 10), (2, 11), (3, 12), (5, 4), (6, 13)]),
+            ("1:3,5,6".into(), "10:12,4,13".into())
+        );
+        assert_eq!(copy_uids(&[(7, 7)]), ("7".into(), "7".into()));
     }
 
     #[test]

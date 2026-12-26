@@ -3,9 +3,10 @@
 
 use std::collections::BTreeSet;
 
+use accordion_core::identity::User;
 use accordion_module::auth::actor;
 use accordion_module::{ApiError, Authenticated};
-use accordion_types::{ItemId, MessageId, ThreadId};
+use accordion_types::{ItemId, MessageId, ThreadId, UserId};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::CONTENT_TYPE;
@@ -22,7 +23,7 @@ use crate::drafts::{Answers, Draft, DraftFile, How, MAX_FILES_SIZE, NewFile, Out
 use crate::later::{self, Writing};
 use crate::message::{COMMAND, MAX_MESSAGE, Person, Read};
 use crate::show::{FORWARD, QUOTE_COMMAND, Quoted, picture_type};
-use crate::store::{Error, Message};
+use crate::store::{Error, Message, Role};
 
 /// The largest draft, as JSON: its text twice, as a page and on its own.
 const MAX_DRAFT: usize = 10 * 1024 * 1024;
@@ -209,15 +210,132 @@ async fn new_draft(
     Ok((StatusCode::CREATED, Json(DraftView::new(saved))))
 }
 
-/// `GET /drafts/{id}`: a draft, to go on writing.
+/// `GET /drafts/{id}`: a draft, to go on writing. One a mail app saved
+/// becomes one of Mail's own, with an ID of its own.
 async fn draft(
     State(state): State<MailState>,
     Authenticated(me): Authenticated,
     Path(id): Path<MessageId>,
 ) -> Result<Json<DraftView>, ApiError> {
-    Ok(Json(DraftView::new(
-        state.store.draft(me.user.id, id).await?,
-    )))
+    let saved = match state.store.draft(me.user.id, id).await {
+        Err(Error::NoDraft) => state.adopt(&me.user, id).await?,
+        other => other?,
+    };
+    Ok(Json(DraftView::new(saved)))
+}
+
+impl MailState {
+    /// Makes a draft a mail app saved in Drafts into one of Mail's own, in
+    /// the same conversation, with its text, pictures, and files. The
+    /// app's message goes once the new draft is whole.
+    async fn adopt(&self, user: &User, id: MessageId) -> Result<Saved, ApiError> {
+        let owner = user.id;
+        let message = match self.store.message(owner, id).await {
+            Err(Error::NotFound) => return Err(Error::NoDraft.into()),
+            other => other?,
+        };
+        let drafts = self.store.mailbox(owner, Role::Drafts).await?;
+        if !message.mailboxes.contains(&drafts) {
+            return Err(Error::NoDraft.into());
+        }
+        let read = match read(&message) {
+            Some(read) => read.clone(),
+            None => {
+                let contents = self.store.contents(message.hash).await?;
+                self.read_now(&contents).await.unwrap_or_default()
+            }
+        };
+        let name = MessageId::generate().as_uuid().simple().to_string();
+        let answer = self.run(&message, &[QUOTE_COMMAND, &name, FORWARD]).await?;
+        let quoted: Quoted = serde_json::from_slice(&answer).map_err(|err| {
+            tracing::warn!(%err, message = %message.id, "the sandbox answered with something else");
+            ApiError::server_problem()
+        })?;
+        let me = self.addresses.of(user).await?.person();
+        let from = read
+            .from
+            .first()
+            .map(|from| from.address.clone())
+            .filter(|address| !address.eq_ignore_ascii_case(&me.address));
+        let draft = Draft {
+            to: read.to.clone(),
+            cc: read.cc.clone(),
+            bcc: read.bcc.clone(),
+            subject: read.subject.clone(),
+            html: quoted.html.clone(),
+            text: quoted.text.clone(),
+            answers: None,
+            from,
+            sign: false,
+        };
+        let saved = self
+            .store
+            .new_draft_in(owner, me.clone(), draft, Some(message.thread))
+            .await?;
+        if let Err(err) = self
+            .adopt_files(owner, &message, &read, &quoted, &saved, me)
+            .await
+        {
+            // The app's draft stays, whole.
+            self.store.drop_draft(owner, saved.id).await?;
+            return Err(err);
+        }
+        match self.store.drop_app_draft(owner, id).await {
+            Ok(()) | Err(Error::NotFound) => {}
+            Err(err) => return Err(err.into()),
+        }
+        Ok(self.store.draft(owner, saved.id).await?)
+    }
+
+    /// Gives an adopted draft its pictures, shown where the app's text
+    /// showed them, and its files.
+    async fn adopt_files(
+        &self,
+        owner: UserId,
+        message: &Message,
+        read: &Read,
+        quoted: &Quoted,
+        saved: &Saved,
+        me: Person,
+    ) -> Result<(), ApiError> {
+        let mut html = saved.draft.html.clone();
+        for (part, shown_as) in &quoted.pictures {
+            let file = attachment(message, *part)?;
+            let Some(kind) = picture_type(&file.content_type) else {
+                continue;
+            };
+            let added = NewFile {
+                name: name_of(&file),
+                content_type: kind.to_owned(),
+                inline: true,
+                contents: self.part(message, owner, *part).await?,
+            };
+            let added = self.store.add_draft_file(owner, saved.id, added).await?;
+            html = html.replace(
+                &format!("cid:{shown_as}"),
+                &format!("cid:{}", added.content_id(saved.id)),
+            );
+        }
+        for file in read.attachments.iter().filter(|file| !file.shown) {
+            let added = NewFile {
+                name: name_of(file),
+                content_type: content_type(&file.content_type),
+                inline: false,
+                contents: self.part(message, owner, file.part).await?,
+            };
+            self.store.add_draft_file(owner, saved.id, added).await?;
+        }
+        if html != saved.draft.html {
+            let draft = Draft {
+                html,
+                ..saved.draft.clone()
+            };
+            self.store
+                .save_draft(owner, me, saved.id, saved.version, draft)
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]

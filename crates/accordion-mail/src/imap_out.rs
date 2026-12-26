@@ -5,7 +5,7 @@
 
 use mail_parser::{MessageParser, MessagePart, PartKind};
 
-use crate::imap_frames::{ANSWERED, DRAFT, FLAGGED, FORWARDED, SEEN};
+use crate::imap_frames::{ANSWERED, DELETED, DRAFT, FLAGGED, FORWARDED, SEEN};
 
 /// Writes `bytes` as an IMAP string: quoted where it can be, else as a
 /// literal.
@@ -46,6 +46,7 @@ pub(crate) fn flags(out: &mut Vec<u8>, bits: u8) {
         (ANSWERED, "\\Answered"),
         (DRAFT, "\\Draft"),
         (FORWARDED, "$Forwarded"),
+        (DELETED, "\\Deleted"),
     ];
     out.push(b'(');
     let mut first = true;

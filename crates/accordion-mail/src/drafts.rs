@@ -311,6 +311,18 @@ impl Store {
         from: Person,
         draft: Draft,
     ) -> Result<Saved, Error> {
+        self.new_draft_in(owner, from, draft, None).await
+    }
+
+    /// Keeps a new draft in `thread`, or without one, in the conversation
+    /// it answers if it does.
+    pub(crate) async fn new_draft_in(
+        &self,
+        owner: UserId,
+        from: Person,
+        draft: Draft,
+        thread: Option<ThreadId>,
+    ) -> Result<Saved, Error> {
         let draft = draft.checked()?;
         let id = MessageId::generate();
         let message = draft.message(&from, id);
@@ -320,9 +332,10 @@ impl Store {
             .storage
             .store_for(owner, OWNER, &key, &message[..], move |tx, blob| {
                 ensure_account(tx, owner)?;
-                let thread = match &draft.answers {
-                    Some(answers) => thread_of(tx, owner, answers.message)?,
-                    None => None,
+                let thread = match (thread, &draft.answers) {
+                    (Some(thread), _) => Some(thread),
+                    (None, Some(answers)) => thread_of(tx, owner, answers.message)?,
+                    (None, None) => None,
                 }
                 .unwrap_or_else(ThreadId::generate);
                 let insertion = Insert {
@@ -591,6 +604,28 @@ impl Store {
         self.db
             .write(move |tx| {
                 check(tx, owner, id, None)?;
+                let modseq = next_modseq(tx, owner)?;
+                touch(tx, owner, id, modseq)?;
+                erase(tx, id)
+            })
+            .await?;
+        self.tell(owner);
+        Ok(())
+    }
+
+    /// Deletes a draft a mail app saved, once Mail has made one of its own
+    /// from it. Mail's own drafts are left alone.
+    pub(crate) async fn drop_app_draft(&self, owner: UserId, id: MessageId) -> Result<(), Error> {
+        self.db
+            .write(move |tx| {
+                let ours: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM mail_drafts WHERE message_id = ?1)",
+                    [id.as_uuid()],
+                    |row| row.get(0),
+                )?;
+                if ours {
+                    return Err(Error::NoDraft);
+                }
                 let modseq = next_modseq(tx, owner)?;
                 touch(tx, owner, id, modseq)?;
                 erase(tx, id)
