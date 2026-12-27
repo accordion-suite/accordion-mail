@@ -40,7 +40,7 @@ imap-codec = { version = "=2.0.0-alpha.10", features = ["ext_condstore_qresync",
 # as the server's.
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 # Reads those reports.
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 ring = "0.17.14"
 # Makes the keys messages are signed with, which ring can't. ring signs.
 rsa = { version = "0.10.0", default-features = false, features = ["encoding", "getrandom"] }
