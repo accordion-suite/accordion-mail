@@ -14,6 +14,7 @@ mod receiving;
 mod relay;
 mod reports;
 mod rules;
+mod setup;
 mod tabs;
 pub(crate) mod writing;
 
@@ -74,6 +75,11 @@ pub(crate) struct MailState {
     pub ears: crate::incoming::Ears,
     /// Pictures from the internet, fetched for readers.
     pub pictures: crate::pictures::Pictures,
+    /// Profiles for Apple devices, waiting for their one download.
+    pub profiles: crate::setup::Profiles,
+    /// Has mail apps' records looked at again, such as when a domain's
+    /// mail starts or stops coming here.
+    pub refind: Arc<tokio::sync::Notify>,
 }
 
 impl MailState {
@@ -94,6 +100,8 @@ impl MailState {
             reads: Arc::new(Semaphore::new(READS)),
             ears,
             pictures: crate::pictures::Pictures::new(services.internet.clone()),
+            profiles: crate::setup::Profiles::default(),
+            refind: Arc::default(),
         }
     }
 }
@@ -131,6 +139,7 @@ pub(crate) fn routes(state: MailState) -> Router {
         .merge(accounts::routes())
         .merge(aliases::routes())
         .merge(rules::routes())
+        .merge(setup::routes())
         .with_state(state)
 }
 

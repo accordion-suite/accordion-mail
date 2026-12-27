@@ -36,6 +36,7 @@ mod relay;
 mod reports;
 mod rules;
 mod search;
+mod setup;
 pub mod show;
 mod sign;
 mod smtp;
@@ -173,6 +174,7 @@ impl Module for Mail {
                 api::MailState::new(&services, store.clone(), addresses.clone(), ears.clone());
             let later = later::Later::new(state.clone());
             let apps = apps::Apps::new(state.clone(), &services);
+            let finder = setup::Finder::new(state.clone());
             let api = api::routes(state);
             if !domains::all(&services.db).await?.is_empty() {
                 // Other servers find this one by it, and send mail to it.
@@ -206,7 +208,9 @@ impl Module for Mail {
                 snoozing,
                 ruling,
                 serving,
+                finding,
             ) = (
+                stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
                 stopping.clone(),
@@ -237,6 +241,7 @@ impl Module for Mail {
                         snoozes.run(snoozing),
                         rules.run(ruling),
                         apps.run(serving),
+                        finder.run(finding),
                         fetcher.run(stopping)
                     );
                     drop(importing);

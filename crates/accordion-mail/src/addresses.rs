@@ -162,6 +162,11 @@ impl Addresses {
         self.server.borrow().as_deref().map(str::to_ascii_lowercase)
     }
 
+    /// Follows the server's name, for work that changes with it.
+    pub(crate) fn server_changes(&self) -> watch::Receiver<Option<String>> {
+        self.server.clone()
+    }
+
     /// The name this server sends to others from, such as
     /// `mail.home.example.com`.
     pub(crate) fn sender(&self) -> Option<String> {

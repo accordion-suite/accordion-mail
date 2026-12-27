@@ -36,6 +36,9 @@ mail-parser = { version = "1.0.4", features = ["full_encoding"] }
 # Reads mail apps' IMAP commands, in the sandbox. Pinned, since 2.0 is
 # still an alpha.
 imap-codec = { version = "=2.0.0-alpha.10", features = ["ext_condstore_qresync", "ext_id", "ext_namespace", "starttls"] }
+# The link to an Apple device's profile, for its camera. The same version
+# as the server's.
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 # Reads those reports.
 quick-xml = "0.42.0"
 ring = "0.17.14"

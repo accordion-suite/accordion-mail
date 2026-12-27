@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use accordion_module::internet::{
-    AppService, AppVisit, AppsListening, Arrival, Connection, Dane, Encrypt, FetchError, Fetched,
-    LookupError, MailServer, Published, Receiving, RecordsError,
+    Answering, AppService, AppVisit, AppsListening, Arrival, Connection, Dane, Encrypt, FetchError,
+    Fetched, LookupError, MailServer, Published, Receiving, RecordsError, ServiceRecord,
 };
 use accordion_module::{BoxFuture, Internet};
 use base64ct::{Base64, Encoding};
@@ -36,6 +36,8 @@ pub struct World {
     /// Where mail apps' connections go, while Mail listens for them.
     visits: Mutex<Option<mpsc::Sender<AppVisit>>>,
     apps: watch::Sender<AppsListening>,
+    /// The other names the server answers for.
+    answering: watch::Sender<Answering>,
 }
 
 #[derive(Default)]
@@ -65,6 +67,10 @@ struct Inside {
     dane: HashMap<String, Result<Dane, LookupError>>,
     /// The web addresses Accordion fetched, in order.
     fetched: Vec<String>,
+    /// SRV records, by name.
+    services: BTreeMap<String, Vec<ServiceRecord>>,
+    /// CNAME records, by name.
+    aliases: BTreeMap<String, String>,
 }
 
 impl World {
@@ -85,6 +91,23 @@ impl World {
     pub fn set_texts(&self, name: &str, texts: &[&str]) {
         let texts = texts.iter().map(|&text| text.to_owned()).collect();
         self.change(|it| it.texts.insert(name.to_owned(), texts));
+    }
+
+    pub fn services_at(&self, name: &str) -> Vec<ServiceRecord> {
+        self.change(|it| it.services.get(name).cloned().unwrap_or_default())
+    }
+
+    pub fn set_services(&self, name: &str, records: Vec<ServiceRecord>) {
+        self.change(|it| it.services.insert(name.to_owned(), records));
+    }
+
+    /// What `name` is an alias for.
+    pub fn alias_of(&self, name: &str) -> Option<String> {
+        self.change(|it| it.aliases.get(name).cloned())
+    }
+
+    pub fn set_alias(&self, name: &str, target: &str) {
+        self.change(|it| it.aliases.insert(name.to_owned(), target.to_owned()));
     }
 
     pub fn texts_at(&self, name: &str) -> Vec<String> {
@@ -285,6 +308,13 @@ impl World {
     }
 }
 
+/// Whether Accordion can change the records at `name`.
+fn is_managed(it: &Inside, name: &str) -> bool {
+    it.managed
+        .iter()
+        .any(|domain| name == domain || name.ends_with(&format!(".{domain}")))
+}
+
 impl Internet for World {
     fn dns_host(&self) -> Option<&'static str> {
         Some("Cloudflare")
@@ -310,6 +340,64 @@ impl Internet for World {
             false => it.texts.insert(name.to_owned(), values),
         });
         Box::pin(async { Ok(()) })
+    }
+
+    fn service_records(&self, name: &str) -> BoxFuture<Result<Vec<ServiceRecord>, RecordsError>> {
+        let found = self.change(|it| match is_managed(it, name) {
+            true => Ok(it.services.get(name).cloned().unwrap_or_default()),
+            false => Err(RecordsError::NotManaged),
+        });
+        Box::pin(async move { found })
+    }
+
+    fn set_service_records(
+        &self,
+        name: &str,
+        records: Vec<ServiceRecord>,
+    ) -> BoxFuture<Result<(), RecordsError>> {
+        let done = self.change(|it| {
+            if !is_managed(it, name) {
+                return Err(RecordsError::NotManaged);
+            }
+            match records.is_empty() {
+                true => it.services.remove(name),
+                false => it.services.insert(name.to_owned(), records),
+            };
+            Ok(())
+        });
+        Box::pin(async move { done })
+    }
+
+    fn point_here(&self, name: &str, here: bool) -> BoxFuture<Result<(), RecordsError>> {
+        let done = self.change(|it| {
+            if !is_managed(it, name) {
+                return Err(RecordsError::NotManaged);
+            }
+            if here {
+                it.aliases
+                    .insert(name.to_owned(), "home.example.com".to_owned());
+            } else if it.aliases.get(name).map(String::as_str) == Some("home.example.com") {
+                it.aliases.remove(name);
+            }
+            Ok(())
+        });
+        Box::pin(async move { done })
+    }
+
+    fn answer_for(&self, names: Vec<String>) {
+        self.answering.send_replace(Answering {
+            ready: !names.is_empty(),
+            names,
+            problem: None,
+        });
+    }
+
+    fn answering(&self) -> watch::Receiver<Answering> {
+        self.answering.subscribe()
+    }
+
+    fn sign(&self, content: Vec<u8>) -> BoxFuture<Result<Vec<u8>, String>> {
+        Box::pin(async move { Ok([b"signed:".as_slice(), &content].concat()) })
     }
 
     fn publish(&self, label: Option<&'static str>) {

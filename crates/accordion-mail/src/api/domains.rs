@@ -301,6 +301,12 @@ async fn remove(
     let keep = removal.records.as_deref() == Some("keep");
     let mut records_left = keep;
     if !keep && let Some(sender) = state.addresses.sender() {
+        if let Some(server) = state.addresses.server_name()
+            && let Err(RecordsError::Failed(why)) =
+                crate::setup::take_away(state.internet.as_ref(), &name, &server).await
+        {
+            tracing::warn!(%why, domain = %name, "couldn't take mail apps' records out");
+        }
         match domain.clear_records(state.internet.as_ref(), &sender).await {
             Ok(()) => {}
             Err(RecordsError::NotManaged) => records_left = true,
@@ -315,6 +321,7 @@ async fn remove(
         state.ears.listen(false);
     }
     state.store.leaving.notify_one();
+    state.refind.notify_one();
     state.record(&me, &name, "removed").await;
     Ok(Json(RemovedView { records_left }))
 }

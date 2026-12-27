@@ -211,6 +211,7 @@ async fn receive(
     };
     domains::set_receiving(&state.store.db, &domain.name, Some(before)).await?;
     state.record(&me, &domain.name, "receiving").await;
+    state.refind.notify_one();
     let domain = state.on_domain(&me, &name).await?;
     state.ask_for_reports(&domain).await;
     Ok(Json(state.receiving_view(&domain).await?))
@@ -252,6 +253,7 @@ async fn stop(
     }
     domains::set_receiving(&state.store.db, &domain.name, None).await?;
     state.record(&me, &domain.name, "not_receiving").await;
+    state.refind.notify_one();
     let domain = state.on_domain(&me, &name).await?;
     state.ask_for_reports(&domain).await;
     Ok(Json(state.receiving_view(&domain).await?))
